@@ -372,8 +372,8 @@ function buildExamPersona(academicLevel, board = null, stream = null, medium = n
 const strictNegativeRules = `
 ⚠️ STRICT NEGATIVE RULES & QUALITY ASSURANCE:
 1. 🎯 100% FACTUAL ACCURACY: The 'correctAnswer' MUST be indisputably correct.
-2. 🧮 SMART FORMATTING: Use standard LaTeX enclosed in SINGLE '$' signs for ALL equations, variables, and fractions (e.g., $\\frac{1}{2}$). 
-3. 🚨 CRITICAL FOR OPTIONS: Any fraction, equation, or math variable inside the options (A, B, C, D) MUST ALWAYS be wrapped in '$' signs.
+2. 🧮 SMART FORMATTING: Use SINGLE '$' LaTeX ONLY for real math/chemistry formulas with fractions, powers, subscripts, roots, or symbols (e.g., $\\frac{I}{R}$, $\\text{Fe}_2\\text{O}_3$, $10^{-12}$). NEVER wrap plain numbers (7, 18, 20), simple units (5 cm, +5 D, J, W, V, A), or plain symbols without subscripts (HCl, NaOH, pH, Na, Hg) in '$' signs — write those as clean plain text.
+3. 🚨 CRITICAL FOR OPTIONS: Wrap fractions, equations, powers, or chemical subscripts inside options (A, B, C, D) in '$' signs, while keeping simple numbers and units as plain text.
 4. ⚡ EXPLANATION RULES (COACHING STYLE): You are a friendly Indian coaching teacher, NOT a textbook. STRICT LANGUAGE MATCHING: The explanation MUST strictly be in the SAME language as the generated question (e.g., if the question is in Hindi, explain in simple Hindi. If English, explain in simple English). Keep it extremely simple, use maximum 2 to 3 very short bullet points. Do NOT use complex vocabulary. If there is a 'Short-Trick' or 'Logic', explain that directly. Make it so easy that a 10th-grade average student can understand it in 5 seconds. Use the exact HTML tag <br><br> for line breaks.
 5. ❌ NO MARKDOWN IN TEXT: NEVER use asterisks (**) or underscores (__) for bolding.
 6. 🔢 INTEGER QUESTIONS: If type is "integer", the 'correctAnswer' MUST be a strict whole number string (e.g., "4", "45") using ONLY numerical digits (0-9). DO NOT include signs, decimals, variables, or words.
