@@ -1125,11 +1125,26 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
             ? rawChapterClean.split(',').map((c) => c.trim()).filter(Boolean)
             : [];
 
+        const examLow = safeTargetExam.toLowerCase();
+        const isBseb = /bseb|bihar/i.test(safeBoard);
+        const isCbse = /cbse/i.test(safeBoard);
+        const isEnglishSub = /english/i.test(safeSubject);
+        const isHindiSub = /hindi|हिंदी/i.test(safeSubject);
+        const isSanskritSub = /sanskrit|संस्कृत/i.test(safeSubject);
+        const isLanguageSub = isEnglishSub || isHindiSub || isSanskritSub;
+
+        const LANG_BATCH_DIRECTIVES = [
+            "BATCH 1 COVERAGE: Focus on the first half of textbook chapters (prose/poetry) and core grammar rules.",
+            "BATCH 2 COVERAGE: Focus on the second half of textbook chapters, author details, and tricky grammar rules. Do NOT repeat basic questions.",
+            "BATCH 3 COVERAGE: Focus on remaining untouched poems, supplementary chapters, and subtle grammar exceptions."
+        ];
+
         const { quizArray, missingCount } = await generateBatchedQuiz({
             totalCount: qCount,
             maxPerBatch: 50,
-            buildBatchParts: ({ batchIndex, totalBatches, batchCount, focusDirective }) => {
+            buildBatchParts: ({ batchIndex, totalBatches, batchCount, startQ, endQ, focusDirective }) => {
                 let batchTopicInstruction = topicInstruction.replace(String(qCount), String(batchCount));
+                let activeFocus = focusDirective;
 
                 if (totalBatches > 1 && chapterList.length >= totalBatches) {
                     const chunkSize = Math.ceil(chapterList.length / totalBatches);
@@ -1137,12 +1152,66 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
                     if (assignedChapters.length > 0) {
                         batchTopicInstruction = `for the subject "${safeSubject}" ${streamContext}, focusing strictly on: "${assignedChapters.join(', ')}". Distribute the ${batchCount} questions EVENLY across these assigned chapters.`;
                     }
+                } else if (isMiscChapter && !isMiscSubject && isLanguageSub) {
+                    // Use language-safe batch guidance (avoids telling Literature/Grammar papers to create "numericals")
+                    activeFocus = totalBatches > 1 ? LANG_BATCH_DIRECTIVES[batchIndex % LANG_BATCH_DIRECTIVES.length] : '';
+
+                    if (isBseb && examLow === 'class10' && isEnglishSub) {
+                        // BSEB Class 10 English: STRICT 60% Literature FIRST (Q1-60), 40% Grammar SECOND (Q61-100)
+                        const totalLit = Math.round(qCount * 0.60);
+                        const litInBatch = Math.max(0, Math.min(endQ, totalLit) - startQ + 1);
+                        const gramInBatch = batchCount - litInBatch;
+                        if (litInBatch > 0 && gramInBatch > 0) {
+                            batchTopicInstruction = `strictly following the official BSEB Class 10th English pattern: Generate the FIRST ${litInBatch} questions strictly from prescribed Literature books (Panorama Part 2 Prose & Poetry + Panorama English Reader), followed by the NEXT ${gramInBatch} questions strictly from Objective Grammar (Tense, Voice, Narration, Preposition, Articles, Spelling, Synonyms/Antonyms, Translation MCQ).`;
+                        } else if (litInBatch > 0) {
+                            batchTopicInstruction = `strictly following the official BSEB Class 10th English pattern: Generate ALL ${litInBatch} questions in this batch strictly from prescribed Literature books (Panorama Part 2 Prose & Poetry + Panorama English Reader). Do NOT include Grammar questions in this batch.`;
+                        } else {
+                            batchTopicInstruction = `strictly following the official BSEB Class 10th English pattern: Generate ALL ${gramInBatch} questions in this batch strictly from Objective Grammar (Tense, Voice, Narration, Preposition, Articles, Spelling, Synonyms/Antonyms, Translation MCQ). Do NOT include Literature questions in this batch.`;
+                        }
+                    } else if (isBseb && examLow === 'class12' && isEnglishSub) {
+                        // BSEB Class 12 English (All 3 Streams): STRICT 60% Grammar FIRST (Q1-60), 40% Literature SECOND (Q61-100)
+                        const totalGram = Math.round(qCount * 0.60);
+                        const gramInBatch = Math.max(0, Math.min(endQ, totalGram) - startQ + 1);
+                        const litInBatch = batchCount - gramInBatch;
+                        if (gramInBatch > 0 && litInBatch > 0) {
+                            batchTopicInstruction = `strictly following the official BSEB Class 12th English pattern: Generate the FIRST ${gramInBatch} questions strictly from Objective Grammar (Time & Tense, Voice, Narration, Modals, Articles, Prepositions, Spelling, Idioms, One-Word Substitution, Sentence Combination), followed by the NEXT ${litInBatch} questions strictly from prescribed Literature (Rainbow Part 2 Prose & Poetry + Story of English).`;
+                        } else if (gramInBatch > 0) {
+                            batchTopicInstruction = `strictly following the official BSEB Class 12th English pattern: Generate ALL ${gramInBatch} questions in this batch strictly from Objective Grammar (Time & Tense, Voice, Narration, Modals, Articles, Prepositions, Spelling, Idioms, One-Word Substitution, Sentence Combination). Do NOT include Literature questions in this batch.`;
+                        } else {
+                            batchTopicInstruction = `strictly following the official BSEB Class 12th English pattern: Generate ALL ${litInBatch} questions in this batch strictly from prescribed Literature (Rainbow Part 2 Prose & Poetry + Story of English). Do NOT include Grammar questions in this batch.`;
+                        }
+                    } else if (isBseb && (examLow === 'class10' || examLow === 'class12') && isHindiSub) {
+                        // BSEB Class 10 & 12 Hindi: Flexible ~50% Literature + ~50% Vyakaran
+                        const litInBatch = Math.round(batchCount * 0.50);
+                        const gramInBatch = batchCount - litInBatch;
+                        const bookNames = examLow === 'class10'
+                            ? 'गोधूलि भाग-2 और वर्णिका भाग-2'
+                            : 'दिगंत भाग-2 (गद्य खंड, काव्य खंड एवं प्रतिपूर्ति)';
+                        batchTopicInstruction = `strictly following the official BSEB Hindi pattern: Include approximately ${litInBatch} questions from Literature (${bookNames} — लेखक परिचय, रचनाएँ और पाठ के मुख्य तथ्य) and ${gramInBatch} questions from Hindi Vyakaran (संधि, समास, कारक, उपसर्ग-प्रत्यय, लिंग, विलोम, पर्यायवाची, मुहावरे, पदबंध, वाक्य शुद्धि).`;
+                    } else if (isBseb && examLow === 'class10' && isSanskritSub) {
+                        const litInBatch = Math.round(batchCount * 0.50);
+                        const gramInBatch = batchCount - litInBatch;
+                        batchTopicInstruction = `strictly following the official BSEB Class 10th Sanskrit pattern: Include approximately ${litInBatch} questions from पीयूषम् पाठ्यपुस्तक and ${gramInBatch} questions from Sanskrit Vyakaran (संधि, समास, कारक-विभक्ति, उपसर्ग-प्रत्यय, शब्दरूप-धातुरूप, अनुवाद).`;
+                    } else if (isCbse && examLow === 'class12' && isEnglishSub) {
+                        batchTopicInstruction = `strictly following CBSE Class 12th English Core: Generate ALL ${batchCount} questions from Flamingo & Vistas Literature chapters and Poetic Devices / Literary Terms. Do NOT include standalone Grammar or letter-writing MCQs.`;
+                    } else if (isCbse && examLow === 'class12' && isHindiSub) {
+                        const litInBatch = Math.round(batchCount * 0.70);
+                        const amInBatch = batchCount - litInBatch;
+                        batchTopicInstruction = `strictly following CBSE Class 12th Hindi Core: Include approximately ${litInBatch} questions from आरोह एवं वितान पाठ्यपुस्तक and ${amInBatch} objective questions from अभिव्यक्ति और माध्यम (पाठ 3, 4, 5, 11-12). Do NOT include essay/letter writing MCQs.`;
+                    } else if (isCbse && examLow === 'class10' && isEnglishSub) {
+                        const litInBatch = Math.round(batchCount * 0.65);
+                        const gramInBatch = batchCount - litInBatch;
+                        batchTopicInstruction = `strictly following CBSE Class 10th English: Include approximately ${litInBatch} questions from First Flight & Footprints without Feet Literature and ${gramInBatch} questions from Objective Grammar (Determiners, Tenses, Modals, Subject-Verb Concord, Reported Speech).`;
+                    } else if (isCbse && examLow === 'class10' && (isHindiSub || isSanskritSub)) {
+                        const litInBatch = Math.round(batchCount * 0.55);
+                        const gramInBatch = batchCount - litInBatch;
+                        batchTopicInstruction = `strictly following CBSE Class 10th ${safeSubject}: Include approximately ${litInBatch} questions from the prescribed textbooks and ${gramInBatch} questions from Objective Vyakaran.`;
+                    }
                 }
 
                 const prompt = `You are an elite, highly experienced examiner and paper setter strictly for ${examContext} ${boardContext}.
                 YOUR TASK: Generate exactly ${batchCount} high-quality Multiple Choice Questions (MCQs) ${batchTopicInstruction}
-                ${focusDirective}
-
+                ${activeFocus}
                 ${languageInstruction}
                 Difficulty Level: ${safeDiff}.
 
