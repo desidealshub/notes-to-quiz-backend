@@ -663,17 +663,23 @@ app.get('/api/v1/admin/metrics', async (req, res) => {
             return res.status(403).json({ success: false, error: "Superadmin access only." });
         }
 
-        const [pdfCountSnap, groupHistSnap, aiDaysSnap] = await Promise.all([
+        const [pdfCountSnap, allHistSnap, aiDaysSnap] = await Promise.all([
             db.collectionGroup('pdf_papers').count().get().catch(() => null),
-            db.collection('history').where('testType', '==', 'group_test').select('groupCode', 'isReattempt').get(),
+            db.collection('history').select('userId', 'groupCode', 'testType', 'isReattempt').get(),
             db.collection('ai_usage_daily').get()
         ]);
 
         const attemptsByCode = {};
-        groupHistSnap.forEach((doc) => {
+        const practiceTestsByUid = {};
+        allHistSnap.forEach((doc) => {
             const d = doc.data() || {};
-            if (d.isReattempt === true || !d.groupCode) return;
-            attemptsByCode[d.groupCode] = (attemptsByCode[d.groupCode] || 0) + 1;
+            if (d.testType === 'group_test') {
+                if (d.isReattempt !== true && d.groupCode) {
+                    attemptsByCode[d.groupCode] = (attemptsByCode[d.groupCode] || 0) + 1;
+                }
+            } else if (d.userId && d.userId !== 'guest_user') {
+                practiceTestsByUid[d.userId] = (practiceTestsByUid[d.userId] || 0) + 1;
+            }
         });
 
         const aiUsageDays = aiDaysSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
@@ -683,6 +689,7 @@ app.get('/api/v1/admin/metrics', async (req, res) => {
             success: true,
             totalCloudPdfs,
             attemptsByCode,
+            practiceTestsByUid,
             aiUsageDays
         });
     } catch (error) {
