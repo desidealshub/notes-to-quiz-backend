@@ -698,6 +698,68 @@ app.get('/api/v1/admin/metrics', async (req, res) => {
     }
 });
 
+// 📱 SUPERADMIN MANUAL PHONEPE / OFFLINE UPI RECORDER (ADMIN SDK — KEEPS FIRESTORE RULES LOCKED)
+app.post('/api/v1/admin/manual-payment', async (req, res) => {
+    try {
+        if (!req.user || req.user.uid !== 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2' || req.user.email !== 'shishirk0401@gmail.com') {
+            return res.status(403).json({ success: false, error: "Superadmin access only." });
+        }
+
+        const uid = xss(String(req.body.uid || '').trim());
+        const email = xss(String(req.body.email || '').trim().slice(0, 120));
+        const planName = xss(String(req.body.planName || 'Direct UPI').trim().slice(0, 40));
+        const amountPaid = Number(req.body.amountPaid || 0);
+        const note = xss(String(req.body.note || 'Direct PhonePe UPI').trim().slice(0, 120));
+
+        if (!uid || !amountPaid || amountPaid <= 0) {
+            return res.status(400).json({ success: false, error: "Valid user and ₹ amount required." });
+        }
+
+        const docId = `UPI_${Date.now()}`;
+        await db.collection('successful_payments').doc(docId).set({
+            uid,
+            email,
+            originalPlan: amountPaid,
+            planName,
+            amountPaid,
+            couponUsed: 'MANUAL_UPI',
+            note,
+            razorpay_payment_id: docId,
+            source: 'manual_upi',
+            timestamp: admin.firestore.FieldValue.serverTimestamp()
+        });
+
+        res.status(200).json({ success: true, id: docId });
+    } catch (error) {
+        console.error("🚨 Manual Payment Save Error:", error);
+        res.status(500).json({ success: false, error: error.message });
+    }
+});
+
+app.delete('/api/v1/admin/manual-payment/:docId', async (req, res) => {
+    try {
+        if (!req.user || req.user.uid !== 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2' || req.user.email !== 'shishirk0401@gmail.com') {
+            return res.status(403).json({ success: false, error: "Superadmin access only." });
+        }
+
+        const safeId = String(req.params.docId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+        if (!safeId) return res.status(400).json({ success: false, error: "Invalid ID." });
+
+        const ref = db.collection('successful_payments').doc(safeId);
+        const doc = await ref.get();
+        if (!doc.exists) return res.status(404).json({ success: false, error: "Record not found." });
+        if (doc.data().source !== 'manual_upi') {
+            return res.status(403).json({ success: false, error: "Only manual UPI records can be deleted." });
+        }
+
+        await ref.delete();
+        res.status(200).json({ success: true });
+    } catch (error) {
+        console.error("🚨 Manual Payment Delete Error:", error);
+        res.status(500).json({ success: false, error: error.message });
+    }
+});
+
 // =======================================================================
 // 🔥 HACK-PROOF & SEQUENTIAL SUPPORT TICKET SYSTEM 🔥
 // =======================================================================
