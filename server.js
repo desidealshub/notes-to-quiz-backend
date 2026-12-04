@@ -58,8 +58,8 @@ const ALLOWED_UPLOAD_MIMES = new Set([
 const upload = multer({
     storage: multer.memoryStorage(),
     limits: {
-        fileSize: 3 * 1024 * 1024, // 3MB max per file
-        files: 6                   // Max 6 files per request
+        fileSize: 10 * 1024 * 1024, // 10MB max per file (PDFs & high-res scans)
+        files: 6                    // Max 6 files per request
     },
     fileFilter: (req, file, cb) => {
         if (ALLOWED_UPLOAD_MIMES.has((file.mimetype || '').toLowerCase())) {
@@ -1221,8 +1221,8 @@ app.post('/api/v1/generate-quiz', upload.array('files', 5), async (req, res) => 
                 totalSize += file.size;
                 fileParts.push({ inlineData: { data: file.buffer.toString("base64"), mimeType: file.mimetype } });
             });
-            if (totalSize > 8 * 1024 * 1024) {
-                throw new Error("Uploaded files are too large. Max 8MB total allowed.");
+            if (totalSize > 14 * 1024 * 1024) {
+                throw new Error("Combined files are too large. Max 14MB total allowed.");
             }
         }
 
@@ -1680,9 +1680,9 @@ app.post('/api/v1/create-class', upload.array('files', 6), async (req, res) => {
             classFileParts.push({ inlineData: { data: file.buffer.toString("base64"), mimeType: file.mimetype } });
         });
 
-        if (totalSize > 8 * 1024 * 1024) {
-            throw new Error("Uploaded files are too large for AI processing. Please upload compressed PDFs or fewer images (Max 8MB total).");
-        }
+        if (totalSize > 14 * 1024 * 1024) {
+                throw new Error("Combined files are too large. Max 14MB total allowed.");
+            }
 
         // 🤖 2 & 3. BATCHED AI CALL (AUTO 50+50 / 50+50+50 FOR >50 QUESTIONS)
         const { quizArray, missingCount } = await generateBatchedQuiz({
@@ -4067,7 +4067,7 @@ app.post('/api/razorpay-webhook', async (req, res) => {
 app.use((err, req, res, next) => {
     if (err instanceof multer.MulterError) {
         if (err.code === 'LIMIT_FILE_SIZE') {
-            return res.status(400).json({ success: false, error: "File too large! Maximum 3MB per file allowed." });
+            return res.status(400).json({ success: false, error: "File too large! Maximum 10MB per file allowed." });
         }
         if (err.code === 'LIMIT_FILE_COUNT') {
             return res.status(400).json({ success: false, error: "Too many files! Maximum 6 files allowed per upload." });
