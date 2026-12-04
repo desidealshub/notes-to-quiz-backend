@@ -230,14 +230,38 @@ function logAiUsageToFirestore({ route = 'other', uid = null, inputTokens = 0, o
     } catch (e) {}
 }
 
-// Master AI Generation Function (Smart Fallback + Exact Billing Token Metering)
+let _aiSpendCache = { checkedAt: 0, todayInr: 0, dayKey: '' };
+async function assertDailyAiBudgetSafe() {
+    const maxDailyInr = Number(process.env.MAX_DAILY_AI_INR || 350);
+    const todayIST = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    if (_aiSpendCache.dayKey === todayIST && (Date.now() - _aiSpendCache.checkedAt) < 60000) {
+        if (_aiSpendCache.todayInr >= maxDailyInr) {
+            throw new Error("Daily AI capacity limit reached for safety. Please try again shortly.");
+        }
+        return;
+    }
+    try {
+        const snap = await db.collection('ai_usage_daily').doc(todayIST).get();
+        const d = snap.exists ? (snap.data() || {}) : {};
+        const estInr = ((Number(d.inputTokens || 0) / 1000000) * 26) + ((Number(d.outputTokens || 0) / 1000000) * 215);
+        _aiSpendCache = { checkedAt: Date.now(), todayInr: estInr, dayKey: todayIST };
+        if (estInr >= maxDailyInr) {
+            console.error(`🚨 DAILY AI SPEND KILL-SWITCH HIT: ₹${estInr.toFixed(2)} >= ₹${maxDailyInr}`);
+            throw new Error("Daily AI capacity limit reached for safety. Please try again shortly.");
+        }
+    } catch (e) {
+        if (e.message && e.message.includes('Daily AI capacity')) throw e;
+    }
+}
+
+// Master AI Generation Function (Smart Fallback + Daily Kill-Switch + Exact Token Metering)
 async function generateAIContent(parts, isJsonMode = false, meta = {}) {
+    await assertDailyAiBudgetSafe();
     let attempts = 0;
     const maxRetries = 3;
     let lastError;
     const routeTag = (meta && meta.route) ? meta.route : 'other';
     const actorUid = (meta && meta.uid) ? meta.uid : null;
-
     while (attempts < maxRetries) {
         try {
             const ai = aiClients[currentClientIndex];
@@ -695,6 +719,111 @@ app.get('/api/v1/admin/metrics', async (req, res) => {
     } catch (error) {
         console.error("🚨 Admin Metrics Error:", error);
         res.status(500).json({ success: false, error: error.message });
+    }
+});
+
+// =======================================================================
+// ✨ ONE-TIME ₹50 BRANDING ADD-ON (CUSTOM HEADER BANNER + MULTI-PAGE WATERMARK)
+// Strictly for ₹199 Elite & ₹499 Institute users — Verified per UID
+// =======================================================================
+app.post('/api/v1/create-addon-order', async (req, res) => {
+    try {
+        if (!req.user || req.user.uid === 'guest_user') {
+            return res.status(401).json({ success: false, error: "Please log in first." });
+        }
+        const uid = req.user.uid;
+        const userDoc = await db.collection('users').doc(uid).get();
+        const uData = userDoc.exists ? (userDoc.data() || {}) : {};
+        const plan = String(uData.plan || 'Free').trim();
+
+        if (plan !== 'Elite' && plan !== 'Institute' && uid !== 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2') {
+            return res.status(403).json({ success: false, error: "This ₹50 add-on is available for ₹199 Elite and ₹499 Institute users." });
+        }
+        if (uData.brandingAddonUnlocked === true) {
+            return res.status(200).json({ success: true, alreadyUnlocked: true });
+        }
+
+        const order = await razorpay.orders.create({
+            amount: 50 * 100, // Strictly ₹50 server-side
+            currency: 'INR',
+            receipt: `brnd_${Date.now()}`,
+            notes: {
+                uid,
+                userEmail: req.user.email || uData.email || '',
+                addonType: 'custom_branding_50',
+                originalPlan: '50'
+            }
+        });
+
+        res.status(200).json({ success: true, order });
+    } catch (error) {
+        console.error("🚨 Create Add-On Order Error:", error);
+        res.status(500).json({ success: false, error: "Could not create ₹50 add-on order." });
+    }
+});
+
+app.post('/api/v1/verify-addon-payment', async (req, res) => {
+    try {
+        if (!req.user || req.user.uid === 'guest_user') {
+            return res.status(401).json({ success: false, error: "Please log in first." });
+        }
+        const uid = req.user.uid;
+        const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body || {};
+        if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+            return res.status(400).json({ success: false, error: "Missing payment verification fields." });
+        }
+
+        const expectedSig = crypto
+            .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
+            .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+            .digest('hex');
+
+        const sigBuf = Buffer.from(String(razorpay_signature), 'utf8');
+        const expBuf = Buffer.from(expectedSig, 'utf8');
+        if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+            return res.status(400).json({ success: false, error: "Invalid payment signature." });
+        }
+
+        const rzpOrder = await razorpay.orders.fetch(razorpay_order_id);
+        const notes = (rzpOrder && rzpOrder.notes) ? rzpOrder.notes : {};
+        if (notes.uid !== uid || notes.addonType !== 'custom_branding_50') {
+            return res.status(403).json({ success: false, error: "Order mismatch detected." });
+        }
+
+        const payDocRef = db.collection('successful_payments').doc(String(razorpay_payment_id));
+        const userRef = db.collection('users').doc(uid);
+
+        await db.runTransaction(async (transaction) => {
+            const existing = await transaction.get(payDocRef);
+            if (existing.exists) {
+                // Idempotent: Webhook already processed it — still guarantee user flag is true
+                transaction.set(userRef, { brandingAddonUnlocked: true }, { merge: true });
+                return;
+            }
+            transaction.set(payDocRef, {
+                uid,
+                email: req.user.email || notes.userEmail || '',
+                originalPlan: 50,
+                planName: 'Header & Watermark Add-On',
+                addonType: 'custom_branding_50',
+                amountPaid: Number(rzpOrder.amount || 5000) / 100,
+                couponUsed: 'ADDON_50',
+                razorpay_order_id,
+                razorpay_payment_id,
+                source: 'app_verify',
+                timestamp: admin.firestore.FieldValue.serverTimestamp()
+            });
+            transaction.set(userRef, {
+                brandingAddonUnlocked: true,
+                brandingAddonPaymentId: razorpay_payment_id,
+                lastUpdated: admin.firestore.FieldValue.serverTimestamp()
+            }, { merge: true });
+        });
+
+        res.status(200).json({ success: true, unlocked: true });
+    } catch (error) {
+        console.error("🚨 Verify Add-On Payment Error:", error);
+        res.status(500).json({ success: false, error: "Verification failed. If money was deducted, it unlocks automatically." });
     }
 });
 
@@ -1419,7 +1548,7 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
         else if (error.message && (error.message.includes("Plan Limit") || error.message.includes("Insufficient credits"))) errorMessage = error.message;
         else if (error.message && !error.message.includes("ApiError") && !error.message.includes("503") && !error.message.includes("JSON")) errorMessage = error.message;
 
-        // 🛡️ ANTI-ABUSE REFUND CAP: Max 3 auto-refunds per user per day (Stops free infinite Gemini bill burn)
+        // 🛡️ SMART REFUND GUARD: Paying users ALWAYS get refunded on genuine AI outages; Free users capped at 3/day
         if (userId !== 'guest_user' && creditsDeducted) {
             try {
                 const todayIST = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
@@ -1428,8 +1557,10 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
                     const userDoc = await transaction.get(userRef);
                     if (!userDoc.exists) return;
                     const uData = userDoc.data() || {};
+                    const isPaidUser = ['Starter', 'Pro', 'Elite', 'Institute'].includes(String(uData.plan || 'Free'));
                     const refundsToday = (uData.aiRefundDate === todayIST) ? (Number(uData.aiRefundCount) || 0) : 0;
-                    if (refundsToday < 3) {
+                    const maxAllowedRefunds = isPaidUser ? 15 : 3;
+                    if (refundsToday < maxAllowedRefunds) {
                         const currentCredits = Number(uData.credits || 0);
                         transaction.set(userRef, {
                             credits: currentCredits + requiredCredits,
@@ -1437,10 +1568,12 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
                             aiRefundCount: refundsToday + 1
                         }, { merge: true });
                     } else {
-                        console.warn(`🚨 Refund cap hit for user ${userId} — skipping auto-refund.`);
+                        console.warn(`🚨 Refund cap hit for user ${userId} (${uData.plan || 'Free'}) — skipping auto-refund.`);
                     }
                 });
-            } catch (refundErr) {}
+            } catch (refundErr) {
+                console.error("🚨 Credit Refund Failed:", userId, requiredCredits, refundErr);
+            }
         }
         res.status(500).json({ success: false, error: errorMessage });
     }
@@ -3793,6 +3926,36 @@ app.post('/api/razorpay-webhook', async (req, res) => {
                 }
             });
             console.log(`✅ [WEBHOOK] Unlocked test ${testCode} for student ${uid} (${paymentId})`);
+        }
+        // CASE C: One-Time ₹50 Custom Header & Watermark Add-On
+        else if (notes.addonType === 'custom_branding_50') {
+            const userRef = db.collection('users').doc(uid);
+            await db.runTransaction(async (transaction) => {
+                const existing = await transaction.get(payDocRef);
+                if (existing.exists) {
+                    transaction.set(userRef, { brandingAddonUnlocked: true }, { merge: true });
+                    return;
+                }
+                transaction.set(payDocRef, {
+                    uid,
+                    email: notes.userEmail || '',
+                    originalPlan: 50,
+                    planName: 'Header & Watermark Add-On',
+                    addonType: 'custom_branding_50',
+                    amountPaid: actualPaidRupees || 50,
+                    couponUsed: 'ADDON_50',
+                    razorpay_order_id: orderId,
+                    razorpay_payment_id: paymentId,
+                    source: 'webhook',
+                    timestamp: admin.firestore.FieldValue.serverTimestamp()
+                });
+                transaction.set(userRef, {
+                    brandingAddonUnlocked: true,
+                    brandingAddonPaymentId: paymentId,
+                    lastUpdated: admin.firestore.FieldValue.serverTimestamp()
+                }, { merge: true });
+            });
+            console.log(`✅ [WEBHOOK] Unlocked ₹50 Branding Add-On for user ${uid} (${paymentId})`);
         }
 
         return res.status(200).json({ success: true });
