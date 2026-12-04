@@ -3710,26 +3710,26 @@ app.post('/api/v1/ban-student', async (req, res) => {
             return res.status(403).json({ success: false, error: "Unauthorized." });
         }
         
-        const { studentUid } = req.body;
-        if (!studentUid) {
-            return res.status(400).json({ success: false, error: "Student UID is required." });
+        const safeStudentUid = (typeof req.body.studentUid === 'string') ? xss(req.body.studentUid.trim()) : '';
+        if (!safeStudentUid || safeStudentUid.length > 128) {
+            return res.status(400).json({ success: false, error: "Valid Student UID is required." });
         }
 
         const teacherUid = req.user.uid;
+        if (safeStudentUid === teacherUid) {
+            return res.status(400).json({ success: false, error: "You cannot ban yourself." });
+        }
+
         const teacherRef = db.collection('users').doc(teacherUid);
-
-        // 1. Add student to banned list
         await teacherRef.set({
-            bannedStudents: admin.firestore.FieldValue.arrayUnion(studentUid)
+            bannedStudents: admin.firestore.FieldValue.arrayUnion(safeStudentUid)
         }, { merge: true });
-
-        // 2. Remove student from active CRM list
-        await teacherRef.collection('my_students').doc(studentUid).delete();
+        await teacherRef.collection('my_students').doc(safeStudentUid).delete();
 
         res.status(200).json({ success: true, message: "Student banned successfully!" });
     } catch (error) {
         console.error("🚨 Ban Student Error:", error);
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: "Could not remove student. Please retry." });
     }
 });
 
