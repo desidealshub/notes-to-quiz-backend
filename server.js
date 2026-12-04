@@ -774,7 +774,7 @@ app.post('/api/v1/verify-addon-payment', async (req, res) => {
         }
 
         const expectedSig = crypto
-            .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
+            .createHmac('sha256', process.env.RAZORPAY_SECRET)
             .update(`${razorpay_order_id}|${razorpay_payment_id}`)
             .digest('hex');
 
@@ -784,8 +784,17 @@ app.post('/api/v1/verify-addon-payment', async (req, res) => {
             return res.status(400).json({ success: false, error: "Invalid payment signature." });
         }
 
-        const rzpOrder = await razorpay.orders.fetch(razorpay_order_id);
+        const [rzpOrder, rzpPayment] = await Promise.all([
+            razorpay.orders.fetch(razorpay_order_id),
+            razorpay.payments.fetch(razorpay_payment_id)
+        ]);
         const notes = (rzpOrder && rzpOrder.notes) ? rzpOrder.notes : {};
+        if (!rzpOrder || !rzpPayment || rzpPayment.order_id !== razorpay_order_id || (rzpPayment.status !== 'captured' && rzpPayment.status !== 'authorized')) {
+            return res.status(400).json({ success: false, error: "Payment is not completed." });
+        }
+        if (Number(rzpPayment.amount) < Number(rzpOrder.amount)) {
+            return res.status(400).json({ success: false, error: "Paid amount mismatch." });
+        }
         if (notes.uid !== uid || notes.addonType !== 'custom_branding_50') {
             return res.status(403).json({ success: false, error: "Order mismatch detected." });
         }
@@ -1122,39 +1131,47 @@ app.post('/api/v1/generate-quiz', upload.array('files', 5), async (req, res) => 
     let creditsDeducted = false;
 
     try {
-        let config = req.body.config ? JSON.parse(req.body.config) : req.body;
-        const { subject, questionCount, academicLevel, difficulty } = config;
-        
-        let qCount = Number(questionCount) || 10;
-        
-        // BACKEND LIMIT ENFORCEMENT
-        if (userId === 'guest_user') qCount = Math.min(qCount, 5);
+        let config = req.body;
+        if (req.body.config) {
+            try { config = JSON.parse(req.body.config); } catch (e) {
+                return res.status(400).json({ success: false, error: "Invalid quiz configuration payload." });
+            }
+        }
+        if (!req.files || req.files.length === 0) {
+            return res.status(400).json({ success: false, error: "Please upload at least 1 image or PDF file." });
+        }
 
+        const cleanStr = (v, max) => String(v || '').replace(/[\r\n`{}[\]]+/g, ' ').trim().slice(0, max);
+        const subject = cleanStr(config.subject, 80);
+        const academicLevel = cleanStr(config.academicLevel, 40) || 'general';
+        const difficulty = ['easy', 'medium', 'hard'].includes(String(config.difficulty || '').toLowerCase())
+            ? String(config.difficulty).toLowerCase()
+            : 'medium';
+
+        let qCount = Number(config.questionCount);
+        if (!Number.isFinite(qCount) || qCount < 1) qCount = 10;
+        qCount = Math.max(1, Math.min(150, Math.floor(qCount)));
+
+        if (userId === 'guest_user') qCount = Math.min(qCount, 5);
         requiredCredits = Math.max(5, Math.ceil(qCount * 2));
         let finalRemainingCredits = "Skipped (Guest)";
 
-        // 🔥 GUEST LOGIC (IP ADDRESS FINGERPRINTING)
         if (userId === 'guest_user') {
             const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-            const ipHash = crypto.createHash('sha256').update(clientIp).digest('hex'); 
+            const ipHash = crypto.createHash('sha256').update(clientIp).digest('hex');
             const ipRef = db.collection('GuestLimits').doc(ipHash);
-            
+
             await db.runTransaction(async (transaction) => {
                 const ipDoc = await transaction.get(ipRef);
-                let attempts = 0;
-                if (ipDoc.exists) attempts = ipDoc.data().attempts || 0;
-                
+                const attempts = ipDoc.exists ? (ipDoc.data().attempts || 0) : 0;
                 if (attempts >= 2) throw new Error("GUEST_LIMIT_REACHED");
-                
-                transaction.set(ipRef, { 
-                    attempts: attempts + 1, 
+                transaction.set(ipRef, {
+                    attempts: attempts + 1,
                     lastUsed: admin.firestore.FieldValue.serverTimestamp(),
-                    ip: clientIp 
+                    ip: clientIp
                 }, { merge: true });
             });
-        } 
-        // 🔥 LOGGED IN USER LOGIC (FREE VS PAID)
-        else {
+        } else {
             const userRef = db.collection('users').doc(userId);
             await db.runTransaction(async (transaction) => {
                 const userDoc = await transaction.get(userRef);
@@ -1168,8 +1185,8 @@ app.post('/api/v1/generate-quiz', upload.array('files', 5), async (req, res) => 
                     if (userDoc.data().freeNotesAttempts !== undefined) freeNotesAttempts = Number(userDoc.data().freeNotesAttempts);
                 }
 
-                // 🚨 BACKEND ENFORCEMENT: FREE PLAN CAN ONLY UPLOAD 2 TIMES TOTAL
-                if (userPlan === 'Free' && currentCredits <= 30) {
+                // 🛡️ Strictly Free plan enforcement (cannot be bypassed by bonus credits)
+                if (userPlan === 'Free') {
                     qCount = Math.min(qCount, 10);
                     if (freeNotesAttempts >= 2) {
                         throw new Error("FREE_UPLOAD_LIMIT_REACHED");
@@ -1177,7 +1194,7 @@ app.post('/api/v1/generate-quiz', upload.array('files', 5), async (req, res) => 
                     transaction.set(userRef, { freeNotesAttempts: freeNotesAttempts + 1 }, { merge: true });
                 }
 
-                let maxAllowedQs = 15; 
+                let maxAllowedQs = 10;
                 if (userPlan === 'Starter') maxAllowedQs = 30;
                 if (userPlan === 'Pro') maxAllowedQs = 50;
                 if (userPlan === 'Elite') maxAllowedQs = 100;
@@ -1187,16 +1204,16 @@ app.post('/api/v1/generate-quiz', upload.array('files', 5), async (req, res) => 
                     throw new Error(`Plan Limit Exceeded! Your current plan (${userPlan}) allows a maximum of ${maxAllowedQs} questions per test. Please upgrade.`);
                 }
 
+                requiredCredits = Math.max(5, Math.ceil(qCount * 2));
                 if (currentCredits < requiredCredits) throw new Error(`Insufficient credits! You need ${requiredCredits} but have ${currentCredits}.`);
-                
+
                 finalRemainingCredits = currentCredits - requiredCredits;
                 transaction.set(userRef, { credits: finalRemainingCredits }, { merge: true });
             });
-            creditsDeducted = true; 
+            creditsDeducted = true;
         }
 
-        const finalSubject = (subject && subject.trim() !== "") ? subject : "Auto-Detected";
-
+        const finalSubject = subject || "Auto-Detected";
         const fileParts = [];
         let totalSize = 0;
         if (req.files) {
@@ -1274,22 +1291,32 @@ app.post('/api/v1/generate-quiz', upload.array('files', 5), async (req, res) => 
             cleanErrorMessage = "Your notes contain restricted or unclear content. Please upload a clearer document.";
         }
 
-        // AUTO-REFUND MECHANIC
+        // 🛡️ SMART AUTO-REFUND CAP (Stops infinite vision-API refund burn loop)
         if (userId !== 'guest_user' && creditsDeducted) {
             try {
+                const todayIST = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
                 const userRef = db.collection('users').doc(userId);
                 await db.runTransaction(async (transaction) => {
                     const userDoc = await transaction.get(userRef);
-                    if (userDoc.exists) {
-                        let currentCredits = Number(userDoc.data().credits || 0);
-                        let freeNotesAttempts = Number(userDoc.data().freeNotesAttempts || 0);
-                        let updates = { credits: currentCredits + requiredCredits };
-                        if (userDoc.data().plan === 'Free' && freeNotesAttempts > 0) {
-                            updates.freeNotesAttempts = freeNotesAttempts - 1;
-                        }
-                        transaction.set(userRef, updates, { merge: true });
-                        console.log(`♻️ Auto-refunded ${requiredCredits} credits to user ${userId}`);
+                    if (!userDoc.exists) return;
+                    const uData = userDoc.data() || {};
+                    const isPaidUser = ['Starter', 'Pro', 'Elite', 'Institute'].includes(String(uData.plan || 'Free'));
+                    const refundsToday = (uData.aiRefundDate === todayIST) ? (Number(uData.aiRefundCount) || 0) : 0;
+                    if (refundsToday >= (isPaidUser ? 15 : 3)) {
+                        console.warn(`🚨 Upload refund cap hit for user ${userId} — skipping auto-refund.`);
+                        return;
                     }
+                    const currentCredits = Number(uData.credits || 0);
+                    const freeNotesAttempts = Number(uData.freeNotesAttempts || 0);
+                    const updates = {
+                        credits: currentCredits + requiredCredits,
+                        aiRefundDate: todayIST,
+                        aiRefundCount: refundsToday + 1
+                    };
+                    if (uData.plan === 'Free' && freeNotesAttempts > 0) {
+                        updates.freeNotesAttempts = freeNotesAttempts - 1;
+                    }
+                    transaction.set(userRef, updates, { merge: true });
                 });
             } catch (refundErr) {
                 console.error("🚨 Refund Transaction Failed:", refundErr);
@@ -1311,29 +1338,28 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
 
     try {
         let { targetExam, subject, chapter, difficulty, questionCount, board, stream, medium } = req.body;
-        let qCount = Number(questionCount) || 10;
+        let qCount = Number(questionCount);
+        if (!Number.isFinite(qCount) || qCount < 1) qCount = 10;
+        qCount = Math.max(1, Math.min(150, Math.floor(qCount)));
 
-        // BACKEND LIMIT ENFORCEMENT
         if (userId === 'guest_user') qCount = Math.min(qCount, 10);
-        
+
         if (!medium && (board === 'Bihar Board' || board === 'BSEB (Bihar Board)' || targetExam === 'Bihar Board')) {
-            medium = 'Hindi'; 
+            medium = 'Hindi';
         }
 
-        requiredCredits = Math.max(5, Math.ceil(qCount * 1)); 
+        requiredCredits = Math.max(5, Math.ceil(qCount * 1));
         let finalRemainingCredits = "Skipped (Guest)";
 
         if (userId === 'guest_user') {
             const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-            const ipHash = crypto.createHash('sha256').update(clientIp).digest('hex'); 
+            const ipHash = crypto.createHash('sha256').update(clientIp).digest('hex');
             const ipRef = db.collection('GuestLimits').doc(ipHash);
-            
+
             await db.runTransaction(async (transaction) => {
                 const ipDoc = await transaction.get(ipRef);
-                let attempts = 0;
-                if (ipDoc.exists) attempts = ipDoc.data().attempts || 0;
+                const attempts = ipDoc.exists ? (ipDoc.data().attempts || 0) : 0;
                 if (attempts >= 2) throw new Error("GUEST_LIMIT_REACHED");
-                
                 transaction.set(ipRef, { attempts: attempts + 1, lastUsed: admin.firestore.FieldValue.serverTimestamp(), ip: clientIp }, { merge: true });
             });
         } else {
@@ -1346,26 +1372,23 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
                     if (userDoc.data().plan !== undefined) userPlan = userDoc.data().plan;
                 }
 
-                // BACKEND ENFORCEMENT: FREE PLAN LIMIT
-                if (userPlan === 'Free' && currentCredits <= 30) {
-                    qCount = Math.min(qCount, 15);
-                }
+                if (userPlan === 'Free') qCount = Math.min(qCount, 15);
 
-                let maxAllowedQs = 15; 
+                let maxAllowedQs = 15;
                 if (userPlan === 'Starter') maxAllowedQs = 30;
                 if (userPlan === 'Pro') maxAllowedQs = 50;
                 if (userPlan === 'Elite') maxAllowedQs = 100;
                 if (userPlan === 'Institute') maxAllowedQs = 150;
 
                 if (qCount > maxAllowedQs) throw new Error(`Plan Limit Exceeded! Your current plan (${userPlan}) allows a maximum of ${maxAllowedQs} questions per test. Please upgrade.`);
+                requiredCredits = Math.max(5, Math.ceil(qCount * 1));
                 if (currentCredits < requiredCredits) throw new Error(`Insufficient credits! Aapke paas ${currentCredits} credits hain.`);
-                
+
                 finalRemainingCredits = currentCredits - requiredCredits;
                 transaction.set(userRef, { credits: finalRemainingCredits }, { merge: true });
             });
             creditsDeducted = true;
         }
-
         // 1. STRICT INPUT SANITIZATION (STOPS PROMPT INJECTION & BILL BURN)
         const cleanField = (v, max) => String(v || '').replace(/[\r\n`{}[\]]+/g, ' ').trim().slice(0, max);
         const safeTargetExam = cleanField(targetExam, 40) || 'general';
@@ -1595,13 +1618,21 @@ app.post('/api/v1/create-class', upload.array('files', 6), async (req, res) => {
             return res.status(403).json({ success: false, error: "Only logged in teachers can create classes." });
         }
         
-        let config = req.body.config ? JSON.parse(req.body.config) : req.body;
-        // ... बाकि का तेरा पूरा पुराना कोड यहाँ से आगे वैसे ही रहेगा ...
+        let config = req.body;
+        if (req.body.config) {
+            try { config = JSON.parse(req.body.config); } catch (e) {
+                return res.status(400).json({ success: false, error: "Invalid class configuration." });
+            }
+        }
         const { className, duration, expiryHours, requireBatch, requireRoll, requirePhone, mode, questionCount, maxStudents, allowedRolls, fee } = config;
-        const capacity = Number(maxStudents) || 50;
-        let qCount = Number(questionCount) || 15;
+        const safeDuration = Math.max(5, Math.min(240, Math.floor(Number(duration) || 30)));
+        const capacity = Math.max(1, Math.min(500, Math.floor(Number(maxStudents) || 50)));
+        const safeExpiryHours = Math.max(1, Math.min(168, Number(expiryHours) || 24));
+        let qCount = Number(questionCount);
+        if (!Number.isFinite(qCount) || qCount < 1) qCount = 15;
+        qCount = Math.max(1, Math.min(150, Math.floor(qCount)));
 
-        if (!className || !duration || Number(duration) < 5) {
+        if (!className || !String(className).trim() || !duration || Number(duration) < 5) {
             return res.status(400).json({ success: false, error: "Invalid class details." });
         }
         if (!req.files || req.files.length === 0) {
@@ -1691,39 +1722,39 @@ app.post('/api/v1/create-class', upload.array('files', 6), async (req, res) => {
         const randomHex = crypto.randomBytes(3).toString('hex').toUpperCase(); 
         const generatedCode = `SK${randomHex}`; 
         
-        // 🚨 1. क्या इस टेस्ट के लिए बच्चों से पैसे लेने हैं? (सिर्फ तभी जब फीस 0 से ज़्यादा हो)
-        const isPremiumTest = Number(fee) > 0; 
-        
-        // 🚨 2. क्या टीचर खुद किसी पेड/प्रीमियम प्लान पर है? (Free को छोड़कर कोई भी प्लान)
+        // 🛡️ STRICT FEE WHITELIST + TEACHER/PLAN GATE (Blocks Free users creating fake ₹5000 tests)
+        const canChargeFee = (userRole === 'teacher' || userRole === 'educator' || userPlan === 'Elite' || userPlan === 'Institute');
+        const requestedFee = Number(fee) || 0;
+        const allowedFees = [0, 10, 20, 30];
+        const finalFee = (canChargeFee && allowedFees.includes(requestedFee)) ? requestedFee : 0;
+        const isPremiumTest = finalFee > 0;
         const isPremiumTeacher = (userPlan !== 'Free');
 
-        // 🔥 THE LIFETIME FIX: अगर टीचर प्रीमियम है, तो उसके सारे टेस्ट (फ्री हो या पेड) कभी एक्सपायर नहीं होंगे! 🔥
-        let finalExpiresAt;
-        if (isPremiumTeacher) {
-            // 100 साल (Never Expire)
-            finalExpiresAt = Date.now() + (100 * 365 * 24 * 60 * 60 * 1000); 
-        } else {
-            // फ्री प्लान वाले टीचर का टेस्ट नॉर्मल टाइम पर एक्सपायर होगा
-            finalExpiresAt = Date.now() + (Number(expiryHours) * 60 * 60 * 1000); 
-        }
+        const finalExpiresAt = isPremiumTeacher
+            ? (Date.now() + 100 * 365 * 24 * 60 * 60 * 1000)
+            : (Date.now() + safeExpiryHours * 60 * 60 * 1000);
+
+        const cleanAllowedRolls = isPremiumTest
+            ? []
+            : (Array.isArray(allowedRolls) ? allowedRolls.map(r => xss(String(r).trim())).filter(Boolean).slice(0, 500) : []);
 
         // 💾 5. SAVE TO DATABASE
         await db.collection('LiveExams').doc(generatedCode).set({
             code: generatedCode,
-            name: safeName,
+            name: safeName.slice(0, 120),
             instructorUid: req.user.uid,
             instructorEmail: req.user.email,
             instructorName: req.user.name,
-            duration: Number(duration),
+            duration: safeDuration,
             requireBatch: Boolean(requireBatch),
             requireRoll: Boolean(requireRoll),
             requirePhone: Boolean(requirePhone),
             maxStudents: capacity,
-            expiresAt: finalExpiresAt, // 👈 टीचर के प्लान के हिसाब से एक्सपायरी
-            quizData: quizArray, 
-            requiresPayment: isPremiumTest, // 👈 टेस्ट पेड है या नहीं, ये fee से तय होगा
-            fee: isPremiumTest ? Number(fee) : 0, 
-            allowedRolls: isPremiumTest ? [] : (Array.isArray(allowedRolls) ? allowedRolls : []),
+            expiresAt: finalExpiresAt,
+            quizData: quizArray,
+            requiresPayment: isPremiumTest,
+            fee: finalFee,
+            allowedRolls: cleanAllowedRolls,
             createdAt: admin.firestore.FieldValue.serverTimestamp(),
             status: 'active'
         });
@@ -1862,17 +1893,24 @@ app.post('/api/v1/create-class', upload.array('files', 6), async (req, res) => {
     } catch (error) {
         console.error("🚨 Class Creation Error:", error);
 
-        // ♻️ AUTO-REFUND MECHANIC
+        // 🛡️ SMART AUTO-REFUND CAP
         if (creditsDeducted) {
             try {
+                const todayIST = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
                 const userRef = db.collection('users').doc(userId);
                 await db.runTransaction(async (transaction) => {
                     const userDoc = await transaction.get(userRef);
-                    if (userDoc.exists) {
-                        let currentCredits = Number(userDoc.data().credits || 0);
-                        transaction.set(userRef, { credits: currentCredits + requiredCredits }, { merge: true });
-                        console.log(`♻️ Auto-refunded ${requiredCredits} credits to teacher ${userId}`);
-                    }
+                    if (!userDoc.exists) return;
+                    const uData = userDoc.data() || {};
+                    const isPaidUser = ['Starter', 'Pro', 'Elite', 'Institute'].includes(String(uData.plan || 'Free'));
+                    const refundsToday = (uData.aiRefundDate === todayIST) ? (Number(uData.aiRefundCount) || 0) : 0;
+                    if (refundsToday >= (isPaidUser ? 15 : 3)) return;
+                    const currentCredits = Number(uData.credits || 0);
+                    transaction.set(userRef, {
+                        credits: currentCredits + requiredCredits,
+                        aiRefundDate: todayIST,
+                        aiRefundCount: refundsToday + 1
+                    }, { merge: true });
                 });
             } catch (refundErr) {
                 console.error("🚨 Refund Transaction Failed:", refundErr);
@@ -2512,6 +2550,16 @@ app.post('/api/v1/start-exam', async (req, res) => {
             }
         }
 
+        // 🛡️ ENFORCE SEAT CAPACITY ON DIRECT API CALLS (Allows existing student re-attempts)
+        const maxSeats = Number(group.maxStudents) || 50;
+        const [seatCountSnap, prevAttemptSnap] = await Promise.all([
+            db.collection('history').where('groupCode', '==', safeCode).count().get(),
+            db.collection('history').where('groupCode', '==', safeCode).where('userId', '==', req.user.uid).limit(1).get()
+        ]);
+        if (prevAttemptSnap.empty && seatCountSnap.data().count >= maxSeats) {
+            return res.status(403).json({ success: false, error: `🚨 CLASS FULL! Maximum ${maxSeats} students allowed.` });
+        }
+
         // 🔥 STRIP ALL ANSWERS & EXPLANATIONS BEFORE SENDING TO STUDENT 🔥
         const rawQuestions = Array.isArray(group.quizData) ? group.quizData : [];
         const sanitizedQuizData = rawQuestions.map((q) => ({
@@ -2973,7 +3021,7 @@ app.post('/api/v1/save-history', async (req, res) => {
         });
     } catch (error) {
         console.error("🚨 Firestore History Error:", error);
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: "Failed to save exam history. Please retry." });
     }
 });
 // =======================================================================
@@ -3114,6 +3162,14 @@ app.get('/api/v1/leaderboard/:code', async (req, res) => {
             return res.status(404).json({ success: false, error: "Class not found." });
         }
 
+        const classData = classDoc.data() || {};
+        const isSuper = (reqUid === 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2' || req.user.email === 'shishirk0401@gmail.com');
+        const isOwner = Boolean(classData.instructorUid && classData.instructorUid === reqUid);
+
+        if (classData.isDeleted === true && !isOwner && !isSuper) {
+            return res.status(404).json({ success: false, error: "Class not found." });
+        }
+
         let students = [];
         let totalScoreSum = 0;
 
@@ -3130,6 +3186,19 @@ app.get('/api/v1/leaderboard/:code', async (req, res) => {
                 timeTaken: d.time || "00:00"
             });
         });
+
+        // 🛡️ ANTI-SCRAPE CHECK: Only teacher, enrolled students, or students who attempted this test can view rankings
+        const hasAttempted = students.some(s => s.uid === reqUid);
+        if (!isOwner && !isSuper && !hasAttempted && classData.instructorUid) {
+            const [crmDoc, stuDoc] = await Promise.all([
+                db.collection('users').doc(classData.instructorUid).collection('my_students').doc(reqUid).get(),
+                db.collection('users').doc(reqUid).get()
+            ]);
+            const joined = (stuDoc.exists && Array.isArray(stuDoc.data().joinedWorkspaces)) ? stuDoc.data().joinedWorkspaces : [];
+            if (!crmDoc.exists && !joined.includes(classData.instructorUid)) {
+                return res.status(403).json({ success: false, error: "Access Denied. You are not enrolled in this class." });
+            }
+        }
 
         const totalStudents = students.length;
         // 🔥 FIX 2: Math.round hataya taaki 1.5 (15%) round hokar 2 (20%) na bane!
@@ -3362,10 +3431,18 @@ app.post('/api/v1/verify-payment', async (req, res) => {
         let finalCreditsToAdd = plan.credits;
         let bonusMessage = "";
         let referrerUidToReward = null;
+        let alreadyHandledByWebhook = false;
 
         await db.runTransaction(async (transaction) => {
             const existingPayDoc = await transaction.get(paymentDocRef);
             if (existingPayDoc.exists) {
+                const ex = existingPayDoc.data() || {};
+                // Idempotent: Webhook beat frontend for the EXACT SAME user & order -> return clean success!
+                if (ex.uid === req.user.uid && ex.razorpay_order_id === razorpay_order_id) {
+                    alreadyHandledByWebhook = true;
+                    finalCreditsToAdd = Number(ex.creditsGranted || plan.credits);
+                    return;
+                }
                 throw new Error("PAYMENT_ALREADY_PROCESSED");
             }
 
@@ -3427,7 +3504,7 @@ app.post('/api/v1/verify-payment', async (req, res) => {
             return res.status(409).json({ success: false, error: "This payment has already been credited." });
         }
         console.error("🚨 Razorpay Verification Error:", error);
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: "Verification delayed. If money was deducted, credits are added automatically." });
     }
 });
 // =======================================================================
@@ -3551,10 +3628,11 @@ app.post('/api/v1/verify-micro-payment', async (req, res) => {
             .update(razorpay_order_id + "|" + razorpay_payment_id)
             .digest('hex');
 
-        if (generated_signature !== razorpay_signature) {
+        const sigBuf = Buffer.from(String(razorpay_signature), 'utf8');
+        const genBuf = Buffer.from(generated_signature, 'utf8');
+        if (sigBuf.length !== genBuf.length || !crypto.timingSafeEqual(sigBuf, genBuf)) {
             return res.status(400).json({ success: false, error: "Signature mismatch. Payment failed." });
         }
-
         // 🛡️ Verify real order & payment directly from Razorpay
         const [rzpOrder, rzpPayment] = await Promise.all([
             razorpay.orders.fetch(razorpay_order_id),
@@ -3590,12 +3668,22 @@ app.post('/api/v1/verify-micro-payment', async (req, res) => {
         const payRef = db.collection('successful_payments').doc(razorpay_payment_id);
         const studentRef = db.collection('users').doc(req.user.uid);
 
+        let alreadyHandledByWebhook = false;
+
         await db.runTransaction(async (transaction) => {
             const existingPay = await transaction.get(payRef);
             if (existingPay.exists) {
+                const ex = existingPay.data() || {};
+                // Idempotent: Webhook beat frontend for same student & order -> guarantee unlock & return 200 OK!
+                if (ex.uid === req.user.uid && ex.razorpay_order_id === razorpay_order_id) {
+                    alreadyHandledByWebhook = true;
+                    transaction.set(studentRef, {
+                        unlockedTests: admin.firestore.FieldValue.arrayUnion(finalTestCode)
+                    }, { merge: true });
+                    return;
+                }
                 throw new Error("MICRO_PAYMENT_ALREADY_PROCESSED");
             }
-
             transaction.set(payRef, {
                 uid: req.user.uid,
                 email: req.user.email || 'student@notestoquiz.in',
@@ -3641,12 +3729,12 @@ app.post('/api/v1/verify-micro-payment', async (req, res) => {
         }).catch(() => {});
 
         res.status(200).json({ success: true, message: "Test unlocked successfully!" });
-    } catch (error) {
+     } catch (error) {
         if (error.message === "MICRO_PAYMENT_ALREADY_PROCESSED") {
             return res.status(409).json({ success: false, error: "Payment already processed." });
         }
         console.error("🚨 Micro-Payment Verify Error:", error);
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: "Verification delayed. If money was deducted, test unlocks automatically." });
     }
 });
 // =======================================================================
@@ -3698,7 +3786,7 @@ app.post('/api/v1/request-payout', async (req, res) => {
             return res.status(400).json({ success: false, error: `Minimum withdrawal is ₹500. Your actual balance is ₹${bal}.` });
         }
         console.error("🚨 Payout Request Error:", error);
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: "Payout request failed. Please retry." });
     }
 });
 // =======================================================================
