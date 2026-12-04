@@ -2080,7 +2080,14 @@ app.post('/api/v1/pdf-papers', async (req, res) => {
             logoBW: Boolean(rawMeta.logoBW !== false),
             logoDataUrl: (typeof rawMeta.logoDataUrl === 'string' && /^data:image\/(png|jpeg|webp);base64,/.test(rawMeta.logoDataUrl) && rawMeta.logoDataUrl.length <= 60000)
                 ? rawMeta.logoDataUrl
-                : ''
+                : '',
+            bannerBW: Boolean(rawMeta.bannerBW !== false),
+            bannerOnAllPages: Boolean(rawMeta.bannerOnAllPages),
+            bannerHideText: Boolean(rawMeta.bannerHideText !== false),
+            watermarkEnabled: Boolean(rawMeta.watermarkEnabled),
+            watermarkType: rawMeta.watermarkType === 'logo' ? 'logo' : 'text',
+            watermarkText: xss(String(rawMeta.watermarkText || '').slice(0, 80)),
+            watermarkOpacity: Math.min(25, Math.max(3, Number(rawMeta.watermarkOpacity) || 9))
         };
 
         const validModes = ['draft', 'live', 'solution_only', 'hidden'];
@@ -3389,7 +3396,9 @@ app.post('/api/v1/verify-payment', async (req, res) => {
             .update(razorpay_order_id + "|" + razorpay_payment_id)
             .digest('hex');
 
-        if (generated_signature !== razorpay_signature) {
+        const sigBuf = Buffer.from(String(razorpay_signature), 'utf8');
+        const genBuf = Buffer.from(generated_signature, 'utf8');
+        if (sigBuf.length !== genBuf.length || !crypto.timingSafeEqual(sigBuf, genBuf)) {
             return res.status(400).json({ success: false, error: "Payment verification failed. Signature mismatch." });
         }
 
@@ -3710,24 +3719,25 @@ app.post('/api/v1/verify-micro-payment', async (req, res) => {
             }
         });
 
-        // Notifications outside critical transaction
-        if (finalTeacherUid) {
-            db.collection('users').doc(finalTeacherUid).collection('notifications').add({
-                title: "💰 You got Paid!",
-                message: `A student unlocked your test (${finalTestName}). You earned ₹${teacherEarned.toFixed(2)}.`,
+        // Notifications outside critical transaction (sent ONCE — blocks replay notification spam)
+        if (!alreadyHandledByWebhook) {
+            if (finalTeacherUid) {
+                db.collection('users').doc(finalTeacherUid).collection('notifications').add({
+                    title: "💰 You got Paid!",
+                    message: `A student unlocked your test (${finalTestName}). You earned ₹${teacherEarned.toFixed(2)}.`,
+                    timestamp: admin.firestore.FieldValue.serverTimestamp(),
+                    read: false
+                }).catch(() => {});
+            }
+
+            db.collection('users').doc(req.user.uid).collection('notifications').add({
+                title: "✅ Payment Successful!",
+                message: `You paid ₹${actualPaidRupees} to unlock "${finalTestName}". You can now start the test.`,
+                testCode: finalTestCode,
                 timestamp: admin.firestore.FieldValue.serverTimestamp(),
                 read: false
             }).catch(() => {});
         }
-
-        db.collection('users').doc(req.user.uid).collection('notifications').add({
-            title: "✅ Payment Successful!",
-            message: `You paid ₹${actualPaidRupees} to unlock "${finalTestName}". You can now start the test.`,
-            testCode: finalTestCode,
-            timestamp: admin.firestore.FieldValue.serverTimestamp(),
-            read: false
-        }).catch(() => {});
-
         res.status(200).json({ success: true, message: "Test unlocked successfully!" });
      } catch (error) {
         if (error.message === "MICRO_PAYMENT_ALREADY_PROCESSED") {
