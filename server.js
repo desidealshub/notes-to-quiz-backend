@@ -163,6 +163,7 @@ app.use('/api/v1/generate-quiz', aiLimiter);
 app.use('/api/v1/generate-custom-test', aiLimiter);
 app.use('/api/v1/create-class', aiLimiter);
 app.use('/api/v1/chat-tutor', aiLimiter);
+app.use('/api/v1/extract-header', aiLimiter);
 
 // 🛡️ STRICT COUPON BRUTE-FORCE LIMITER (Max 10 attempts per 15 mins per IP)
 const couponLimiter = rateLimit({
@@ -833,6 +834,80 @@ app.post('/api/v1/verify-addon-payment', async (req, res) => {
     } catch (error) {
         console.error("🚨 Verify Add-On Payment Error:", error);
         res.status(500).json({ success: false, error: "Verification failed. If money was deducted, it unlocks automatically." });
+    }
+});
+
+// ✨ AI PHOTO-TO-EDITABLE-HEADER CLONER (EXTRACTS CLEAN TEXT, LAYOUT & LOGO BOX)
+app.post('/api/v1/extract-header', upload.single('file'), async (req, res) => {
+    try {
+        if (!req.user || req.user.uid === 'guest_user') {
+            return res.status(401).json({ success: false, error: "Please log in first." });
+        }
+        const uid = req.user.uid;
+        const isSuper = (uid === 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2' || req.user.email === 'shishirk0401@gmail.com');
+
+        if (!isSuper) {
+            const uDoc = await db.collection('users').doc(uid).get();
+            const uData = uDoc.exists ? (uDoc.data() || {}) : {};
+            if (uData.brandingAddonUnlocked !== true) {
+                return res.status(403).json({ success: false, error: "🔒 Unlock the ₹50 Custom Header & Watermark Add-On first." });
+            }
+        }
+
+        if (!req.file || !req.file.buffer) {
+            return res.status(400).json({ success: false, error: "Please upload a header photo." });
+        }
+
+        const prompt = `You are a precision OCR and Indian coaching question-paper layout analyzer.
+        Analyze the uploaded photo of a school/coaching question paper header (ignore phone bezels, shadows, camera watermarks like "realme", and questions below the header).
+        Extract the exact header elements into a SINGLE pure JSON object (NO markdown, NO array):
+        {
+          "topLeftTag": "e.g. Estd - 2012 or empty string if absent",
+          "topRightTag": "e.g. Mob No. - 8507283477 or *** Best of Luck *** if absent",
+          "instituteName": "Main coaching/school name in exact script (English or Hindi)",
+          "addressLine": "Address / location line below coaching name",
+          "classBannerLine": "Classes taught line e.g. Class - VII, VIII, IX, Xth (or empty string)",
+          "boardBadgeText": "Boxed board/exam label e.g. BIHAR BOARD or CBSE (or empty string)",
+          "hasBorderBox": true or false (true if the header is enclosed in a rectangular box/frame),
+          "logoLayout": "both" if identical logos appear on BOTH left and right sides, "left" if only one logo is on the left, or "none" if no logo is present,
+          "logoBox": [ymin, xmin, ymax, xmax] normalized 0 to 1000 tightly enclosing the cleanest single coaching logo emblem (or null if no logo)
+        }
+        RULES:
+        - NEVER include phone camera watermarks, timestamps, or status bars.
+        - Fix minor perspective/shadow cutoffs only if clearly readable; never invent fake phone numbers.
+        - Return ONLY raw JSON starting with '{' and ending with '}'.`;
+
+        const response = await generateAIContent([
+            { text: prompt },
+            { inlineData: { data: req.file.buffer.toString('base64'), mimeType: req.file.mimetype } }
+        ], true, { route: 'custom_pdf', uid });
+
+        let raw = String(response.text || '').replace(/```json/gi, '').replace(/```/gi, '').trim();
+        const sIdx = raw.indexOf('{');
+        const eIdx = raw.lastIndexOf('}');
+        if (sIdx !== -1 && eIdx !== -1) raw = raw.slice(sIdx, eIdx + 1);
+        const parsed = JSON.parse(raw);
+
+        const safeBox = (Array.isArray(parsed.logoBox) && parsed.logoBox.length === 4 && parsed.logoBox.every(n => Number.isFinite(Number(n))))
+            ? parsed.logoBox.map(n => Math.max(0, Math.min(1000, Math.round(Number(n)))))
+            : null;
+
+        const header = {
+            topLeftTag: xss(String(parsed.topLeftTag || '').trim().slice(0, 50)),
+            topRightTag: xss(String(parsed.topRightTag || '').trim().slice(0, 60)),
+            instituteName: xss(String(parsed.instituteName || '').trim().slice(0, 120)),
+            addressLine: xss(String(parsed.addressLine || '').trim().slice(0, 180)),
+            classBannerLine: xss(String(parsed.classBannerLine || '').trim().slice(0, 120)),
+            boardBadgeText: xss(String(parsed.boardBadgeText || '').trim().slice(0, 60)),
+            hasBorderBox: Boolean(parsed.hasBorderBox),
+            logoLayout: ['left', 'both', 'none'].includes(parsed.logoLayout) ? parsed.logoLayout : 'left',
+            logoBox: safeBox
+        };
+
+        res.status(200).json({ success: true, header });
+    } catch (error) {
+        console.error("🚨 Extract Header Error:", error);
+        res.status(500).json({ success: false, error: "Could not read header from this photo. Try a clearer crop." });
     }
 });
 
@@ -2087,7 +2162,12 @@ app.post('/api/v1/pdf-papers', async (req, res) => {
             watermarkEnabled: Boolean(rawMeta.watermarkEnabled),
             watermarkType: rawMeta.watermarkType === 'logo' ? 'logo' : 'text',
             watermarkText: xss(String(rawMeta.watermarkText || '').slice(0, 80)),
-            watermarkOpacity: Math.min(25, Math.max(3, Number(rawMeta.watermarkOpacity) || 9))
+            watermarkOpacity: Math.min(25, Math.max(3, Number(rawMeta.watermarkOpacity) || 9)),
+            topLeftTag: xss(String(rawMeta.topLeftTag || '').slice(0, 50)),
+            classBannerLine: xss(String(rawMeta.classBannerLine || '').slice(0, 120)),
+            boardBadgeText: xss(String(rawMeta.boardBadgeText || '').slice(0, 60)),
+            headerBorderBox: Boolean(rawMeta.headerBorderBox),
+            logoLayout: ['left', 'both', 'none'].includes(rawMeta.logoLayout) ? rawMeta.logoLayout : 'left'
         };
 
         const validModes = ['draft', 'live', 'solution_only', 'hidden'];
