@@ -396,8 +396,8 @@ function buildExamPersona(academicLevel, board = null, stream = null, medium = n
 
 const strictNegativeRules = `
 ⚠️ STRICT NEGATIVE RULES & QUALITY ASSURANCE:
-1. 🎯 100% FACTUAL ACCURACY: The 'correctAnswer' MUST be indisputably correct.
-2. 🧮 SMART FORMATTING: Use SINGLE '$' LaTeX ONLY for real math/chemistry formulas with fractions, powers, subscripts, roots, or symbols (e.g., $\\frac{I}{R}$, $\\text{Fe}_2\\text{O}_3$, $10^{-12}$). NEVER wrap plain numbers (7, 18, 20), simple units (5 cm, +5 D, J, W, V, A), or plain symbols without subscripts (HCl, NaOH, pH, Na, Hg) in '$' signs — write those as clean plain text.
+1. 🎯 100% FACTUAL ACCURACY & UNIQUE OPTIONS: The 'correctAnswer' MUST be indisputably correct. All 4 options (A, B, C, D) MUST be strictly unique — NEVER repeat the same value in two options.
+2. 🧮 SMART FORMATTING: Use SINGLE '$' LaTeX ONLY for real math/chemistry formulas with fractions, powers, subscripts, roots, or symbols (in JSON always double-escape backslashes: $\\\\frac{I}{R}$, $\\\\text{Fe}_2\\\\text{O}_3$, $10^{-12}$). NEVER wrap plain numbers (7, 18, 20), simple units (5 cm, +5 D, J, W, V, A), or plain symbols without subscripts (HCl, NaOH, pH, Na, Hg) in '$' signs — write those as clean plain text.
 3. 🚨 CRITICAL FOR OPTIONS: Wrap fractions, equations, powers, or chemical subscripts inside options (A, B, C, D) in '$' signs, while keeping simple numbers and units as plain text.
 4. ⚡ EXPLANATION RULES (COACHING STYLE): You are a friendly Indian coaching teacher, NOT a textbook. STRICT LANGUAGE MATCHING: The explanation MUST strictly be in the SAME language as the generated question (e.g., if the question is in Hindi, explain in simple Hindi. If English, explain in simple English). Keep it extremely simple, use maximum 2 to 3 very short bullet points. Do NOT use complex vocabulary. If there is a 'Short-Trick' or 'Logic', explain that directly. Make it so easy that a 10th-grade average student can understand it in 5 seconds. Use the exact HTML tag <br><br> for line breaks.
 5. ❌ NO MARKDOWN IN TEXT: NEVER use asterisks (**) or underscores (__) for bolding.
@@ -405,21 +405,48 @@ const strictNegativeRules = `
 7. 📊 MATCH THE COLUMNS: If a question is "Match the following", you MUST format Column I and Column II strictly SIDE-BY-SIDE using an HTML table inside the 'question' field like this: <table style='width:100%; border-collapse:collapse; margin-top:10px; font-size:0.9em;'><tr style='border-bottom:1px solid #cbd5e1; text-align:left;'><th style='padding:6px;'>Column I</th><th style='padding:6px;'>Column II</th></tr><tr><td style='padding:6px; vertical-align:top;'>(A) Item 1</td><td style='padding:6px; vertical-align:top;'>(P) Match 1</td></tr></table>. Use ONLY single quotes (') inside HTML attributes so JSON never breaks. NEVER stack the two columns one below the other.
 8. 🚨 CRITICAL JSON RULE: Return PURE JSON ARRAY ONLY. NO markdown tags like \`\`\`json. NO introductory or closing text. Start exactly with '[' and end with ']'.
 9. 🚨You MUST explain the correct answer in a detailed, step-by-step format. Use HTML tags for formatting: use <b> for bold, <br> for line breaks, and <ul><li> for bullet points. NEVER output the explanation as a single continuous paragraph. Break it down logically.`;    
-// 🔥 THE ULTIMATE JSON PARSER (FIXES ALL MARKDOWN BUGS)
+
+// 🔥 THE ULTIMATE JSON + LATEX PARSER (KILLS \text -> ext & \frac -> rac WITHOUT TRIPLE-BACKSLASH BUG)
+function repairCorruptedLatexInObj(val) {
+    if (typeof val === 'string') {
+        return val
+            .replace(/\t(ext|extbf|extit|extrm|imes|heta|au|an|o|riangle|ilde)\b/g, '\\t$1')
+            .replace(/\f(rac|orall)\b/g, '\\f$1')
+            .replace(/\x08(eta|inom|ar|egin|f|matrix|ot)\b/g, '\\b$1')
+            .replace(/\r(ightarrow|ho|ight|angle)\b/g, '\\r$1');
+    }
+    if (Array.isArray(val)) return val.map(repairCorruptedLatexInObj);
+    if (val && typeof val === 'object') {
+        const out = {};
+        for (const k of Object.keys(val)) out[k] = repairCorruptedLatexInObj(val[k]);
+        return out;
+    }
+    return val;
+}
+
 function safeJSONParse(str) {
+    let cleanStr = String(str || '').replace(/```json/gi, '').replace(/```/gi, '').trim();
+    const firstBracket = cleanStr.indexOf('[');
+    const lastBracket = cleanStr.lastIndexOf(']');
+    if (firstBracket !== -1 && lastBracket !== -1) {
+        cleanStr = cleanStr.substring(firstBracket, lastBracket + 1);
+    }
+
+    // Escape single-backslash LaTeX commands colliding with JSON \t, \f, \b, \r, \n BEFORE JSON.parse
+    const preFixed = cleanStr.replace(
+        /(^|[^\\])\\(text|textbf|textit|textrm|times|theta|tau|tan|to|triangle|tilde|frac|forall|beta|binom|bar|begin|bf|bmatrix|bot|rightarrow|Rightarrow|rho|right|rangle|neq|nu|nabla|notin)\b/g,
+        '$1\\\\$2'
+    );
+
     try {
-        return JSON.parse(str);
+        return repairCorruptedLatexInObj(JSON.parse(preFixed));
     } catch (e) {
         try {
-            // Aggressively strip Markdown and any text outside the JSON array
-            let cleanStr = str.replace(/```json/gi, '').replace(/```/gi, '').trim();
-            const firstBracket = cleanStr.indexOf('[');
-            const lastBracket = cleanStr.lastIndexOf(']');
-            if (firstBracket !== -1 && lastBracket !== -1) {
-                cleanStr = cleanStr.substring(firstBracket, lastBracket + 1);
-            }
-            cleanStr = cleanStr.replace(/\\(?!["\\/bfnrt])/g, "\\\\"); 
-            return JSON.parse(cleanStr);
+            // Safely escape single invalid backslashes (e.g. \alpha) while leaving valid \\ pairs untouched
+            const fallbackFixed = preFixed.replace(/\\(["\\/bfnrtu])|\\(.)/g, (m, valid, invalid) => {
+                return valid ? m : '\\\\' + invalid;
+            });
+            return repairCorruptedLatexInObj(JSON.parse(fallbackFixed));
         } catch (fatalError) {
             console.error("🚨 FATAL JSON PARSE ERROR. AI Output was:", str);
             throw new Error("Mathematical formatting generated by AI caused a glitch. Please try again.");
@@ -428,15 +455,18 @@ function safeJSONParse(str) {
 }
 
 // =======================================================================
-// ⚡ SMART PARALLEL BATCH ENGINE (50+50 / 50+50+50 FOR 60-150 Q PAPERS)
+// ⚡ 25-Q WAVE BATCH ENGINE + ANTI-DUP AVOID LIST + AUTO-REFILL (100/100 Qs)
 // =======================================================================
 const BATCH_FOCUS_DIRECTIVES = [
-    "BATCH 1 FOCUS: Cover foundational concepts, core laws, direct formulas, and the earlier portion of the syllabus/notes.",
-    "BATCH 2 FOCUS: Cover applied numericals, conceptual traps, middle-to-later topics, and analytical MCQs. DO NOT repeat basic definition questions.",
-    "BATCH 3 FOCUS: Cover deeper textbook/NCERT edge cases, comparisons, statement-based logic, and untouched sub-topics. DO NOT repeat questions from earlier parts."
+    "BATCH 1 FOCUS: Cover core definitions, S.I. units, basic laws, and foundational NCERT facts from the beginning of the syllabus.",
+    "BATCH 2 FOCUS: Cover formulas, direct numerical problems, device principles, and core applications.",
+    "BATCH 3 FOCUS: Cover conceptual traps, cause-and-effect reasoning, comparisons, and properties.",
+    "BATCH 4 FOCUS: Cover experimental observations, daily-life examples, diagrams/rules, and middle-to-later subtopics.",
+    "BATCH 5 FOCUS: Cover higher-order board MCQs, tricky distractors, exceptions, and statement-based questions.",
+    "BATCH 6 FOCUS: Cover remaining untouched minor topics, constants, equations, and synthesis questions."
 ];
 
-function splitIntoBatches(totalCount, maxPerBatch = 50) {
+function splitIntoBatches(totalCount, maxPerBatch = 25) {
     const total = Math.max(1, Number(totalCount) || 10);
     if (total <= maxPerBatch) return [total];
     const numBatches = Math.ceil(total / maxPerBatch);
@@ -449,82 +479,104 @@ function splitIntoBatches(totalCount, maxPerBatch = 50) {
     return batches;
 }
 
-async function generateBatchedQuiz({ totalCount, maxPerBatch = 50, skipDedup = false, aiMeta = {}, buildBatchParts }) {
+async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, skipDedup = false, aiMeta = {}, buildBatchParts }) {
     const batchSizes = splitIntoBatches(totalCount, maxPerBatch);
-
-    // Fast path: <= 50 Qs runs as a single call with zero overhead
-    if (batchSizes.length === 1) {
-        const parts = buildBatchParts({
-            batchIndex: 0,
-            totalBatches: 1,
-            batchCount: batchSizes[0],
-            startQ: 1,
-            endQ: batchSizes[0],
-            focusDirective: ''
-        });
-        const response = await generateAIContent(parts, true, aiMeta);
-        const parsed = safeJSONParse(response.text);
-        if (!Array.isArray(parsed) || parsed.length === 0) {
-            throw new Error("AI returned empty quiz data. Please retry.");
-        }
-        return { quizArray: parsed.slice(0, totalCount), missingCount: Math.max(0, totalCount - parsed.length) };
-    }
-
-    // Multi-batch path (51 to 150 Qs): staggered parallel calls (800ms apart)
-    let runningStart = 1;
-    const jobs = batchSizes.map((batchCount, idx) => {
-        const startQ = runningStart;
-        const endQ = runningStart + batchCount - 1;
-        runningStart = endQ + 1;
-        const focusDirective = BATCH_FOCUS_DIRECTIVES[idx % BATCH_FOCUS_DIRECTIVES.length];
-
-        return (async () => {
-            if (idx > 0) await new Promise((r) => setTimeout(r, idx * 800));
-            const parts = buildBatchParts({
-                batchIndex: idx,
-                totalBatches: batchSizes.length,
-                batchCount,
-                startQ,
-                endQ,
-                focusDirective
-            });
-            const response = await generateAIContent(parts, true, aiMeta);
-            const arr = safeJSONParse(response.text);
-            if (!Array.isArray(arr) || arr.length === 0) {
-                throw new Error(`Batch ${idx + 1} returned empty array`);
-            }
-            return arr;
-        })();
-    });
-
-    const settled = await Promise.allSettled(jobs);
     const seenKeys = new Set();
     const merged = [];
     let firstError = null;
 
-    settled.forEach((result, idx) => {
-        if (result.status === 'fulfilled' && Array.isArray(result.value)) {
-            result.value.forEach((q) => {
-                if (!q || !q.question) return;
-                if (skipDedup) {
-                    merged.push(q);
-                    return;
-                }
-                const normKey = String(q.question)
-                    .toLowerCase()
-                    .replace(/\s+/g, '')
-                    .replace(/[.,?!:;'"`~()]/g, '')
-                    .slice(0, 140);
-                if (!seenKeys.has(normKey)) {
-                    seenKeys.add(normKey);
-                    merged.push(q);
-                }
-            });
-        } else if (!firstError) {
-            firstError = result.reason;
-            console.warn(`⚠️ Batch ${idx + 1}/${batchSizes.length} failed:`, result.reason?.message || result.reason);
-        }
+    const addUniqueQuestions = (arr) => {
+        if (!Array.isArray(arr)) return;
+        arr.forEach((q) => {
+            if (!q || !q.question) return;
+            if (skipDedup) {
+                merged.push(q);
+                return;
+            }
+            const normKey = String(q.question)
+                .toLowerCase()
+                .replace(/\s+/g, '')
+                .replace(/[.,?!:;'"`~()]/g, '')
+                .slice(0, 140);
+            if (!seenKeys.has(normKey)) {
+                seenKeys.add(normKey);
+                merged.push(q);
+            }
+        });
+    };
+
+    const buildAvoidText = () => {
+        if (skipDedup || merged.length === 0) return '';
+        const stems = merged
+            .slice(-65)
+            .map((q) => String(q.question || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().slice(0, 58))
+            .filter(Boolean);
+        return stems.length > 0
+            ? `\n🚫 STRICT ANTI-DUPLICATE LIST (DO NOT repeat or rephrase any of these already generated questions): ${stems.join(' | ')}`
+            : '';
+    };
+
+    let runningStart = 1;
+    const specs = batchSizes.map((batchCount, idx) => {
+        const spec = {
+            batchIndex: idx,
+            totalBatches: batchSizes.length,
+            batchCount,
+            startQ: runningStart,
+            endQ: runningStart + batchCount - 1,
+            focusDirective: batchSizes.length > 1 ? BATCH_FOCUS_DIRECTIVES[idx % BATCH_FOCUS_DIRECTIVES.length] : ''
+        };
+        runningStart = spec.endQ + 1;
+        return spec;
     });
+
+    // Waves of 2: prevents 429 spikes & passes Wave 1 stems to Wave 2/3 avoid-list
+    for (let w = 0; w < specs.length; w += 2) {
+        const wave = specs.slice(w, w + 2);
+        const avoidDirective = buildAvoidText();
+
+        const settled = await Promise.allSettled(wave.map(async (spec, localIdx) => {
+            if (localIdx > 0) await new Promise((r) => setTimeout(r, 450));
+            const parts = buildBatchParts({
+                ...spec,
+                focusDirective: `${spec.focusDirective}${avoidDirective}`
+            });
+            const response = await generateAIContent(parts, true, aiMeta);
+            const arr = safeJSONParse(response.text);
+            if (!Array.isArray(arr) || arr.length === 0) {
+                throw new Error(`Batch ${spec.batchIndex + 1} returned empty array`);
+            }
+            return arr;
+        }));
+
+        settled.forEach((result) => {
+            if (result.status === 'fulfilled') addUniqueQuestions(result.value);
+            else if (!firstError) {
+                firstError = result.reason;
+                console.warn(`⚠️ Wave batch failed:`, result.reason?.message || result.reason);
+            }
+        });
+    }
+
+    // 🔁 AUTO-REFILL PASS: Tops up missing questions cleanly if short after dedup
+    const deficit = totalCount - merged.length;
+    if (!skipDedup && merged.length > 0 && deficit >= 2 && deficit <= 30) {
+        try {
+            const askCount = Math.min(25, deficit + 3);
+            const refillParts = buildBatchParts({
+                batchIndex: specs.length,
+                totalBatches: specs.length + 1,
+                batchCount: askCount,
+                startQ: merged.length + 1,
+                endQ: totalCount,
+                focusDirective: `REFILL BATCH: Generate ${askCount} BRAND-NEW untouched MCQs from remaining syllabus angles.${buildAvoidText()}`
+            });
+            const refillRes = await generateAIContent(refillParts, true, aiMeta);
+            addUniqueQuestions(safeJSONParse(refillRes.text));
+        } catch (refillErr) {
+            console.warn("⚠️ Auto-refill skipped:", refillErr?.message || refillErr);
+        }
+    }
 
     const minAcceptable = Math.ceil(totalCount * 0.5);
     if (merged.length < minAcceptable) {
@@ -534,7 +586,6 @@ async function generateBatchedQuiz({ totalCount, maxPerBatch = 50, skipDedup = f
     const finalQuiz = merged.slice(0, totalCount);
     return { quizArray: finalQuiz, missingCount: Math.max(0, totalCount - finalQuiz.length) };
 }
-
 // ==========================================
 // --- API ROUTES ---
 // ==========================================
@@ -844,7 +895,7 @@ app.post('/api/v1/extract-header', upload.single('file'), async (req, res) => {
             return res.status(401).json({ success: false, error: "Please log in first." });
         }
         const uid = req.user.uid;
-        const isSuper = (uid === 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2' || req.user.email === 'shishirk0401@gmail.com');
+        const isSuper = (uid === 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2' && req.user.email === 'shishirk0401@gmail.com');
 
         if (!isSuper) {
             const uDoc = await db.collection('users').doc(uid).get();
@@ -857,6 +908,9 @@ app.post('/api/v1/extract-header', upload.single('file'), async (req, res) => {
         if (!req.file || !req.file.buffer) {
             return res.status(400).json({ success: false, error: "Please upload a header photo." });
         }
+        if (!/^image\/(jpeg|jpg|png|webp)$/i.test(req.file.mimetype || '')) {
+            return res.status(400).json({ success: false, error: "Only JPG, PNG, or WEBP header photos are allowed." });
+        }
 
         const prompt = `You are a precision OCR and Indian coaching question-paper layout analyzer.
         Analyze the uploaded photo of a school/coaching question paper header (ignore phone bezels, shadows, camera watermarks like "realme", and questions below the header).
@@ -868,13 +922,13 @@ app.post('/api/v1/extract-header', upload.single('file'), async (req, res) => {
           "addressLine": "Address / location line below coaching name",
           "classBannerLine": "Classes taught line e.g. Class - VII, VIII, IX, Xth (or empty string)",
           "boardBadgeText": "Boxed board/exam label e.g. BIHAR BOARD or CBSE (or empty string)",
-          "hasBorderBox": true or false (true if the header is enclosed in a rectangular box/frame),
+          "hasBorderBox": true or false,
           "logoLayout": "both" if identical logos appear on BOTH left and right sides, "left" if only one logo is on the left, or "none" if no logo is present,
           "logoBox": [ymin, xmin, ymax, xmax] normalized 0 to 1000 tightly enclosing the cleanest single coaching logo emblem (or null if no logo)
         }
         RULES:
         - NEVER include phone camera watermarks, timestamps, or status bars.
-        - Fix minor perspective/shadow cutoffs only if clearly readable; never invent fake phone numbers.
+        - Never invent fake phone numbers.
         - Return ONLY raw JSON starting with '{' and ending with '}'.`;
 
         const response = await generateAIContent([
@@ -910,6 +964,7 @@ app.post('/api/v1/extract-header', upload.single('file'), async (req, res) => {
         res.status(500).json({ success: false, error: "Could not read header from this photo. Try a clearer crop." });
     }
 });
+
 
 // 📱 SUPERADMIN MANUAL PHONEPE / OFFLINE UPI RECORDER (ADMIN SDK — KEEPS FIRESTORE RULES LOCKED)
 app.post('/api/v1/admin/manual-payment', async (req, res) => {
@@ -1305,7 +1360,7 @@ app.post('/api/v1/generate-quiz', upload.array('files', 5), async (req, res) => 
 
         const { quizArray, missingCount } = await generateBatchedQuiz({
          totalCount: qCount,
-         maxPerBatch: 50,
+         maxPerBatch: 25,
          aiMeta: { route: 'scan_notes', uid: userId },
          buildBatchParts: ({ batchCount, focusDirective }) => {
                 const prompt = `You are a ruthless and expert academic examiner. Analyze the attached image/file carefully.
@@ -1330,7 +1385,7 @@ app.post('/api/v1/generate-quiz', upload.array('files', 5), async (req, res) => 
             }
         });
 
-        // Proportional credit refund if any single batch in a 100/150-Q run returned fewer Qs
+        let refundedCredits = 0;
         if (missingCount > 0 && userId !== 'guest_user' && creditsDeducted) {
             const refundDiff = Math.min(requiredCredits, Math.ceil(missingCount * 2));
             if (refundDiff > 0) {
@@ -1338,10 +1393,11 @@ app.post('/api/v1/generate-quiz', upload.array('files', 5), async (req, res) => 
                     credits: admin.firestore.FieldValue.increment(refundDiff)
                 }, { merge: true }).catch(() => {});
                 if (typeof finalRemainingCredits === 'number') finalRemainingCredits += refundDiff;
+                refundedCredits = refundDiff;
             }
         }
 
-        res.status(200).json({ success: true, quizArray, remainingCredits: finalRemainingCredits });
+        res.status(200).json({ success: true, quizArray, remainingCredits: finalRemainingCredits, refundedCredits });
     } catch (error) {
         console.error("🚨 Individual Generation Error:", error.message);
 
@@ -1529,7 +1585,7 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
 
         const { quizArray, missingCount } = await generateBatchedQuiz({
          totalCount: qCount,
-         maxPerBatch: 50,
+         maxPerBatch: 25,
          aiMeta: { route: 'custom_pdf', uid: userId },
          buildBatchParts: ({ batchIndex, totalBatches, batchCount, startQ, endQ, focusDirective }) => {
                 let batchTopicInstruction = topicInstruction.replace(String(qCount), String(batchCount));
@@ -1627,7 +1683,7 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
             }
         });
 
-        // Proportional credit refund if any batch returned fewer Qs
+        let refundedCredits = 0;
         if (missingCount > 0 && userId !== 'guest_user' && creditsDeducted) {
             const refundDiff = Math.min(requiredCredits, Math.ceil(missingCount * 1));
             if (refundDiff > 0) {
@@ -1635,10 +1691,11 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
                     credits: admin.firestore.FieldValue.increment(refundDiff)
                 }, { merge: true }).catch(() => {});
                 if (typeof finalRemainingCredits === 'number') finalRemainingCredits += refundDiff;
+                refundedCredits = refundDiff;
             }
         }
 
-        res.status(200).json({ success: true, quizArray, remainingCredits: finalRemainingCredits });
+        res.status(200).json({ success: true, quizArray, remainingCredits: finalRemainingCredits, refundedCredits });
     } catch (error) {
         console.error("🚨 Custom Generation Error:", error.message || error);
         let errorMessage = "AI Servers are experiencing high demand right now. Please try again in 1 minute.";
@@ -1762,7 +1819,7 @@ app.post('/api/v1/create-class', upload.array('files', 6), async (req, res) => {
         // 🤖 2 & 3. BATCHED AI CALL (AUTO 50+50 / 50+50+50 FOR >50 QUESTIONS)
         const { quizArray, missingCount } = await generateBatchedQuiz({
          totalCount: qCount,
-         maxPerBatch: 50,
+         maxPerBatch: 25,
          skipDedup: mode === 'manual-key',
          aiMeta: { route: 'create_class', uid: userId },
          buildBatchParts: ({ batchCount, startQ, endQ, focusDirective }) => {
@@ -2167,7 +2224,14 @@ app.post('/api/v1/pdf-papers', async (req, res) => {
             classBannerLine: xss(String(rawMeta.classBannerLine || '').slice(0, 120)),
             boardBadgeText: xss(String(rawMeta.boardBadgeText || '').slice(0, 60)),
             headerBorderBox: Boolean(rawMeta.headerBorderBox),
-            logoLayout: ['left', 'both', 'none'].includes(rawMeta.logoLayout) ? rawMeta.logoLayout : 'left'
+            logoLayout: ['left', 'both', 'none'].includes(rawMeta.logoLayout) ? rawMeta.logoLayout : 'left',
+            paperTemplate: rawMeta.paperTemplate === 'classic_double' ? 'classic_double' : 'modern',
+            chapterStripText: xss(String(rawMeta.chapterStripText || '').slice(0, 120)),
+            instFontSize: Math.min(32, Math.max(14, Number(rawMeta.instFontSize) || 23)),
+            subFontSize: Math.min(14, Math.max(7, Number(rawMeta.subFontSize) || 9.2)),
+            logoSize: Math.min(26, Math.max(10, Number(rawMeta.logoSize) || 17)),
+            qFontSize: Math.min(13, Math.max(7.5, Number(rawMeta.qFontSize) || 8.8)),
+            qGapMm: Math.min(6, Math.max(0.6, Number(rawMeta.qGapMm) || 1.8))
         };
 
         const validModes = ['draft', 'live', 'solution_only', 'hidden'];
