@@ -455,7 +455,7 @@ function safeJSONParse(str) {
 }
 
 // =======================================================================
-// ⚡ 25-Q WAVE BATCH ENGINE + ANTI-DUP AVOID LIST + AUTO-REFILL (100/100 Qs)
+// ⚡ ZERO-DUPLICATE SEQUENTIAL BATCH ENGINE + SMART FUZZY DEDUP + EXACT REFILL
 // =======================================================================
 const BATCH_FOCUS_DIRECTIVES = [
     "BATCH 1 FOCUS: Cover core definitions, S.I. units, basic laws, and foundational NCERT facts from the beginning of the syllabus.",
@@ -465,6 +465,74 @@ const BATCH_FOCUS_DIRECTIVES = [
     "BATCH 5 FOCUS: Cover higher-order board MCQs, tricky distractors, exceptions, and statement-based questions.",
     "BATCH 6 FOCUS: Cover remaining untouched minor topics, constants, equations, and synthesis questions."
 ];
+
+const DEDUP_STOPWORDS = new Set([
+    'the', 'is', 'are', 'was', 'were', 'of', 'in', 'to', 'for', 'on', 'at', 'by', 'with', 'from', 'as', 'an', 'a',
+    'what', 'which', 'who', 'where', 'when', 'why', 'how', 'following', 'correct', 'statement', 'used', 'called',
+    'known', 'between', 'value', 'unit', 'formula', 'relation', 'equal', 'does', 'not', 'can', 'be', 'its', 'their',
+    'क्या', 'है', 'हैं', 'था', 'थे', 'का', 'के', 'की', 'को', 'में', 'से', 'पर', 'और', 'या', 'तथा', 'एवं',
+    'एक', 'किसी', 'किस', 'कौन', 'सा', 'सी', 'किसे', 'कहते', 'होता', 'होती', 'होते', 'करता', 'करती', 'करते',
+    'करने', 'वाला', 'वाली', 'वाले', 'लिए', 'द्वारा', 'अनुसार', 'निम्नलिखित', 'निम्न', 'इनमें', 'सही', 'गलत',
+    'मान', 'सूत्र', 'मात्रक', 'इकाई', 'संबंध', 'बराबर', 'उपयोग', 'प्रयोग', 'निवारण', 'किया', 'जाता', 'जाती',
+    'दिया', 'सकता', 'सकती', 'क्यों', 'कहाँ', 'कब', 'कितना', 'कितने', 'कितनी', 'रूप', 'प्रकार', 'बीच', 'तब', 'तो', 'यदि'
+]);
+
+function extractMeaningfulTokens(text) {
+    const clean = String(text || '')
+        .toLowerCase()
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\\[a-z]+/g, ' ');
+    const words = clean.split(/[^\p{L}\p{N}\p{M}]+/u).filter(Boolean);
+    const out = new Set();
+    for (const w of words) {
+        if (w.length < 2 && !/^\d$/.test(w)) continue;
+        if (DEDUP_STOPWORDS.has(w)) continue;
+        out.add(w);
+    }
+    return out;
+}
+
+function getNormalizedAnswerValue(q) {
+    const key = String((q && q.correctAnswer) || '').trim().toUpperCase();
+    const raw = (q && q.options && q.options[key] !== undefined) ? q.options[key] : key;
+    return String(raw || '')
+        .toLowerCase()
+        .replace(/<[^>]+>/g, '')
+        .replace(/[\s$.,;:()'"`~-]+/g, '');
+}
+
+function hasDuplicateOptions(q) {
+    if (!q || (q.type || 'single') === 'integer' || !q.options || typeof q.options !== 'object') return false;
+    const vals = ['A', 'B', 'C', 'D']
+        .map((k) => String(q.options[k] || '').toLowerCase().replace(/<[^>]+>/g, '').replace(/\s+/g, '').trim())
+        .filter(Boolean);
+    return vals.length >= 2 && new Set(vals).size < vals.length;
+}
+
+function isFuzzyDuplicateQuestion(candidateTokens, candidateAns, existingMetaList) {
+    if (candidateTokens.size < 2) return false;
+    for (const ex of existingMetaList) {
+        if (ex.tokens.size < 2) continue;
+        let inter = 0;
+        for (const t of candidateTokens) {
+            if (ex.tokens.has(t)) inter++;
+        }
+        if (inter === 0) continue;
+
+        const minSize = Math.min(candidateTokens.size, ex.tokens.size);
+        const unionSize = candidateTokens.size + ex.tokens.size - inter;
+        const jaccard = inter / unionSize;
+        const containment = inter / minSize;
+
+        // 1. High overall wording overlap (rephrased duplicate)
+        if (jaccard >= 0.72 || (minSize >= 4 && containment >= 0.82)) return true;
+
+        // 2. Moderate topic overlap + identical correct answer (e.g. 1 kWh / Ohm's Law rephrased)
+        const sameAns = Boolean(candidateAns && candidateAns.length >= 2 && candidateAns === ex.ans);
+        if (sameAns && (containment >= 0.50 || jaccard >= 0.42)) return true;
+    }
+    return false;
+}
 
 function splitIntoBatches(totalCount, maxPerBatch = 25) {
     const total = Math.max(1, Number(totalCount) || 10);
@@ -480,8 +548,13 @@ function splitIntoBatches(totalCount, maxPerBatch = 25) {
 }
 
 async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, skipDedup = false, aiMeta = {}, buildBatchParts }) {
-    const batchSizes = splitIntoBatches(totalCount, maxPerBatch);
+    const startedAt = Date.now();
+    // Stay safely inside Cloudflare's 100s proxy limit: 25/batch up to 100 Qs, 30/batch for 101-150 Qs
+    const effectiveBatchSize = totalCount > 100 ? Math.max(maxPerBatch, 30) : maxPerBatch;
+    const batchSizes = splitIntoBatches(totalCount, effectiveBatchSize);
+
     const seenKeys = new Set();
+    const existingMetaList = [];
     const merged = [];
     let firstError = null;
 
@@ -493,27 +566,38 @@ async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, skipDedup = f
                 merged.push(q);
                 return;
             }
+            // Reject broken MCQs with repeated options (e.g. Option A == Option C) so refill replaces them
+            if (hasDuplicateOptions(q)) return;
+
             const normKey = String(q.question)
                 .toLowerCase()
+                .replace(/<[^>]+>/g, '')
                 .replace(/\s+/g, '')
                 .replace(/[.,?!:;'"`~()]/g, '')
                 .slice(0, 140);
-            if (!seenKeys.has(normKey)) {
-                seenKeys.add(normKey);
-                merged.push(q);
-            }
+            if (seenKeys.has(normKey)) return;
+
+            const tokens = extractMeaningfulTokens(q.question);
+            const ansVal = getNormalizedAnswerValue(q);
+            if (isFuzzyDuplicateQuestion(tokens, ansVal, existingMetaList)) return;
+
+            seenKeys.add(normKey);
+            existingMetaList.push({ tokens, ans: ansVal });
+            merged.push(q);
         });
     };
 
     const buildAvoidText = () => {
         if (skipDedup || merged.length === 0) return '';
-        const stems = merged
-            .slice(-65)
-            .map((q) => String(q.question || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().slice(0, 58))
-            .filter(Boolean);
-        return stems.length > 0
-            ? `\n🚫 STRICT ANTI-DUPLICATE LIST (DO NOT repeat or rephrase any of these already generated questions): ${stems.join(' | ')}`
-            : '';
+        const items = merged.map((q, idx) => {
+            const stem = String(q.question || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().slice(0, 52);
+            const ansKey = String(q.correctAnswer || '').trim().toUpperCase();
+            const ansTxt = (q.options && q.options[ansKey] !== undefined)
+                ? String(q.options[ansKey]).replace(/<[^>]+>/g, '').trim().slice(0, 22)
+                : '';
+            return `${idx + 1}) ${stem}${ansTxt ? ` [${ansTxt}]` : ''}`;
+        });
+        return `\n🚫 STRICT ANTI-DUPLICATE LIST (Already generated — DO NOT repeat, rephrase, or test the same fact/formula again): ${items.join(' | ')}`;
     };
 
     let runningStart = 1;
@@ -530,13 +614,11 @@ async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, skipDedup = f
         return spec;
     });
 
-    // Waves of 2: prevents 429 spikes & passes Wave 1 stems to Wave 2/3 avoid-list
-    for (let w = 0; w < specs.length; w += 2) {
-        const wave = specs.slice(w, w + 2);
+    // Sequential batch-by-batch execution: EVERY batch sees ALL prior questions -> 0 parallel duplicates
+    for (let i = 0; i < specs.length; i++) {
+        const spec = specs[i];
         const avoidDirective = buildAvoidText();
-
-        const settled = await Promise.allSettled(wave.map(async (spec, localIdx) => {
-            if (localIdx > 0) await new Promise((r) => setTimeout(r, 450));
+        try {
             const parts = buildBatchParts({
                 ...spec,
                 focusDirective: `${spec.focusDirective}${avoidDirective}`
@@ -546,35 +628,38 @@ async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, skipDedup = f
             if (!Array.isArray(arr) || arr.length === 0) {
                 throw new Error(`Batch ${spec.batchIndex + 1} returned empty array`);
             }
-            return arr;
-        }));
-
-        settled.forEach((result) => {
-            if (result.status === 'fulfilled') addUniqueQuestions(result.value);
-            else if (!firstError) {
-                firstError = result.reason;
-                console.warn(`⚠️ Wave batch failed:`, result.reason?.message || result.reason);
-            }
-        });
+            addUniqueQuestions(arr);
+        } catch (err) {
+            if (!firstError) firstError = err;
+            console.warn(`⚠️ Sequential batch ${i + 1}/${specs.length} failed:`, err?.message || err);
+        }
     }
 
-    // 🔁 AUTO-REFILL PASS: Tops up missing questions cleanly if short after dedup
-    const deficit = totalCount - merged.length;
-    if (!skipDedup && merged.length > 0 && deficit >= 2 && deficit <= 30) {
+    // 🔁 STRICT AUTO-REFILL LOOP (Runs even for deficit === 1 so 99/100 always becomes 100/100!)
+    let refillPass = 0;
+    while (!skipDedup && merged.length > 0 && merged.length < totalCount && refillPass < 2) {
+        if ((Date.now() - startedAt) > 78000) {
+            console.warn(`⏱️ Skipping refill pass ${refillPass + 1} to stay safely inside Cloudflare 100s timeout.`);
+            break;
+        }
+        const deficit = totalCount - merged.length;
+        if (deficit > 35) break;
+        refillPass++;
         try {
-            const askCount = Math.min(25, deficit + 3);
+            const askCount = Math.min(25, deficit + 4);
             const refillParts = buildBatchParts({
-                batchIndex: specs.length,
-                totalBatches: specs.length + 1,
+                batchIndex: specs.length + refillPass - 1,
+                totalBatches: specs.length + refillPass,
                 batchCount: askCount,
                 startQ: merged.length + 1,
                 endQ: totalCount,
-                focusDirective: `REFILL BATCH: Generate ${askCount} BRAND-NEW untouched MCQs from remaining syllabus angles.${buildAvoidText()}`
+                focusDirective: `EXACT REFILL PASS ${refillPass}: Generate ${askCount} BRAND-NEW, 100% UNIQUE MCQs from completely untouched concepts/facts (strictly distinct options, zero overlap with list below).${buildAvoidText()}`
             });
             const refillRes = await generateAIContent(refillParts, true, aiMeta);
             addUniqueQuestions(safeJSONParse(refillRes.text));
         } catch (refillErr) {
-            console.warn("⚠️ Auto-refill skipped:", refillErr?.message || refillErr);
+            console.warn(`⚠️ Auto-refill pass ${refillPass} skipped:`, refillErr?.message || refillErr);
+            break;
         }
     }
 
@@ -586,6 +671,7 @@ async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, skipDedup = f
     const finalQuiz = merged.slice(0, totalCount);
     return { quizArray: finalQuiz, missingCount: Math.max(0, totalCount - finalQuiz.length) };
 }
+
 // ==========================================
 // --- API ROUTES ---
 // ==========================================
@@ -1598,8 +1684,12 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
                         batchTopicInstruction = `for the subject "${safeSubject}" ${streamContext}, focusing strictly on: "${assignedChapters.join(', ')}". Distribute the ${batchCount} questions EVENLY across these assigned chapters.`;
                     }
                 } else if (isMiscChapter && !isMiscSubject && isLanguageSub) {
-                    // Use language-safe batch guidance (avoids telling Literature/Grammar papers to create "numericals")
-                    activeFocus = totalBatches > 1 ? LANG_BATCH_DIRECTIVES[batchIndex % LANG_BATCH_DIRECTIVES.length] : '';
+                    // Use language-safe batch guidance while PRESERVING the anti-duplicate avoid list
+                    const avoidTail = (typeof focusDirective === 'string' && focusDirective.includes('STRICT ANTI-DUPLICATE'))
+                        ? focusDirective.slice(focusDirective.indexOf('\n🚫'))
+                        : '';
+                    activeFocus = (totalBatches > 1 ? LANG_BATCH_DIRECTIVES[batchIndex % LANG_BATCH_DIRECTIVES.length] : '') + avoidTail;
+                    
 
                     if (isBseb && examLow === 'class10' && isEnglishSub) {
                         // BSEB Class 10 English: STRICT 60% Literature FIRST (Q1-60), 40% Grammar SECOND (Q61-100)
@@ -2220,6 +2310,7 @@ app.post('/api/v1/pdf-papers', async (req, res) => {
             watermarkType: rawMeta.watermarkType === 'logo' ? 'logo' : 'text',
             watermarkText: xss(String(rawMeta.watermarkText || '').slice(0, 80)),
             watermarkOpacity: Math.min(25, Math.max(3, Number(rawMeta.watermarkOpacity) || 9)),
+            watermarkSize: Math.min(85, Math.max(20, Number(rawMeta.watermarkSize) || 44)),
             topLeftTag: xss(String(rawMeta.topLeftTag || '').slice(0, 50)),
             classBannerLine: xss(String(rawMeta.classBannerLine || '').slice(0, 120)),
             boardBadgeText: xss(String(rawMeta.boardBadgeText || '').slice(0, 60)),
