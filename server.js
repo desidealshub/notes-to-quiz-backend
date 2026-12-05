@@ -1527,7 +1527,7 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
         const safeStream = cleanField(stream, 30);
         const safeMedium = cleanField(medium, 20);
         const safeSubject = cleanField(subject, 80) || 'General';
-        let safeChapter = cleanField(chapter, 260) || 'Full Syllabus';
+        let safeChapter = cleanField(chapter, 900) || 'Full Syllabus';
         const safeDiff = ['easy', 'medium', 'hard'].includes(String(difficulty || '').toLowerCase())
             ? String(difficulty).toLowerCase()
             : 'medium';
