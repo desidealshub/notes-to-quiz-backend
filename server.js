@@ -1480,14 +1480,20 @@ app.post('/api/v1/generate-quiz', upload.array('files', 5), async (req, res) => 
          maxPerBatch: 25,
          aiMeta: { route: 'scan_notes', uid: userId },
          buildBatchParts: ({ batchCount, focusDirective }) => {
-                const prompt = `You are a ruthless and expert academic examiner. Analyze the attached image/file carefully.
-                YOUR TASK: Extract the core TOPICS, FORMULAS, and CONCEPTS from these notes. Then, generate exactly ${batchCount} highly rigorous questions testing those specific concepts.
+                const scanToneRule = (difficulty === 'hard')
+                    ? `Generate challenging, multi-step conceptual questions strictly matching the attached notes.`
+                    : `AUTO-ADAPT LEVEL & KEEP IT SHORT: First detect the true level of the uploaded image/file (kids chart, school textbook, college notes, or competitive exam) and strictly match that natural level.
+                - Keep EVERY question crisp, natural, and short (1 line, 6–16 words max). NEVER stuff two questions into one sentence and NEVER use robotic phrases like "In the given chart/image, which..." when a direct question works better.
+                - Keep options (A, B, C, D) concise (1–6 words max). Match the language of the uploaded notes naturally.`;
+
+                const prompt = `You are a skilled and practical Indian teacher. Analyze the attached image/file carefully.
+                YOUR TASK: Extract the core facts, topics, formulas, or items from these notes and generate exactly ${batchCount} clean, accurate MCQs testing them.
+                ${scanToneRule}
                 Subject context: "${finalSubject}"
                 ${focusDirective}
 
-                ${personaBlock}
+                ${academicLevel && academicLevel.toLowerCase() !== 'general' ? personaBlock : `Difficulty: ${difficulty}.`}
                 ${strictNegativeRules}
-
                 CRITICAL SCHEMA: Return ONLY a raw JSON array matching this exact structure:
                 [
                   {
@@ -1730,12 +1736,33 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
         ];
 
         const boardStyleRule = isBoardExam
-            ? `\n📏 STRICT BOARD EXAM LENGTH & STYLE RULE (NO UPSC ESSAYS!):\n- Keep EVERY question short, direct, and crisp (maximum 1 to 1.5 lines, 8–18 words) — exactly like official ${safeBoard || 'Board'} 1-mark objective exam papers.\n- Keep EVERY option (A, B, C, D) ultra-short (1 to 6 words max — e.g. a name, date, place, term, or crisp phrase). NEVER write long 2-line sentence options or UPSC statement-style paragraphs.\n- NEVER ask the same fact twice using synonyms (e.g. do not ask both निधन and मृत्यु, or ask 'आदर्श समाज' twice).`
+            ? `\n📏 STRICT BOARD EXAM LENGTH & STYLE RULE (NO UPSC ESSAYS!):\n- Keep EVERY question short, direct, and crisp (maximum 1 to 1.5 lines, 8–18 words) — exactly like official ${safeBoard || 'Board'} 1-mark objective exam papers.\n- Keep EVERY option (A, B, C, D) ultra-short (1 to 6 words max — e.g. a name, date, place, term, or crisp phrase). NEVER write UPSC-style multi-statement paragraphs or long sentence options.\n- NEVER ask the same fact twice using synonyms (e.g. do not ask both निधन and मृत्यु, or ask 'आदर्श समाज' twice).`
             : '';
 
         const writerCoverageRule = (isBoardExam && isLanguageSub && !isGrammarOnlySub)
             ? `\n✍️ WRITER & TEXTBOOK COVERAGE: For every literature chapter, include crisp 1-mark questions on Author/Poet introduction (लेखक/कवि का नाम, जन्म-मृत्यु, जन्म स्थान, रचनाएँ, विधा) along with direct chapter facts, characters, quotes, and word meanings.`
             : '';
+
+        const isNeetExam = (examLow === 'neet');
+        const isJeeExam = (examLow === 'jee_mains' || examLow === 'jee_adv');
+        let neetJeeNcertRule = '';
+
+        if (isNeetExam || isJeeExam) {
+            const subLow = safeSubject.toLowerCase();
+            const assertionRule = isNeetExam
+                ? `\n- MANDATORY ASSERTION–REASON MIX: At least 20–25% of questions in EVERY batch (minimum 2 questions if batch >= 8) MUST be strict NTA Assertion–Reason questions formatted cleanly with <br>:\n  "Assertion (A): ...<br>Reason (R): ..."\n  with the EXACT 4 NTA options:\n  A: "Both A and R are true and R is the correct explanation of A"\n  B: "Both A and R are true but R is not the correct explanation of A"\n  C: "A is true but R is false"\n  D: "A is false but R is true"\n- NEVER refer to missing/unseen figures (never write "in the given diagram/figure" since no image is attached).`
+                : `\n- NEVER refer to missing/unseen figures (never write "in the given diagram/figure" since no image is attached).`;
+
+            if (isNeetExam && (subLow.includes('bio') || subLow.includes('botany') || subLow.includes('zoology'))) {
+                neetJeeNcertRule = `\n🧬 STRICT NEET NCERT LINE-BY-LINE MODE (NTA PATTERN):\n- Source 100% of facts strictly from Class 11 & 12 NCERT Biology lines, summary boxes, tables, scientist names, years, and exact NCERT terms.\n- Authentic NTA mix: ~45% direct NCERT line-by-line factual MCQs, ~25% Assertion–Reason (exact format below), ~15% Statement I / Statement II, and ~15% Match the Columns (side-by-side HTML table).${assertionRule}`;
+            } else if (subLow.includes('chem')) {
+                neetJeeNcertRule = `\n⚗️ STRICT ${isNeetExam ? 'NEET' : 'JEE'} NCERT CHEMISTRY MODE (ORGANIC, INORGANIC & PHYSICAL):\n- INORGANIC: Strictly pick NCERT Class 11 & 12 lines, anomalous trends, exceptions (IE, EA, bond angles, colour of ions/precipitates, hybridisation, magnetic moment, coordination isomers).\n- ORGANIC: Strictly test NCERT named reactions, exact reagents/conditions, major product traps, stability/acidity/basicity orders, and IUPAC naming.\n- STRUCTURAL BOND FORMULAS: For IUPAC/functional group questions, write explicit bond-shown condensed formulas in LaTeX (e.g., $\\\\text{CH}_3-\\\\text{CH}(\\\\text{Cl})-\\\\text{CH}=\\\\text{CH}-\\\\text{CHO}$, $\\\\text{HC}\\\\equiv\\\\text{C}-\\\\text{CH}_2-\\\\text{OH}$).${assertionRule}`;
+            } else if (subLow.includes('phy')) {
+                neetJeeNcertRule = `\n⚡ STRICT ${isNeetExam ? 'NEET' : 'JEE'} NTA PHYSICS MODE:\n- Anchor strictly in NCERT Class 11 & 12 Physics + recent NTA exam patterns.\n- Mix formula-trap numericals, dimensional/ratio shortcuts, conceptual Statement I/II, and NCERT 'Points to Ponder' edge cases.${assertionRule}`;
+            } else {
+                neetJeeNcertRule = `\n🎯 STRICT ${isNeetExam ? 'NEET' : 'JEE'} NTA NCERT MODE:\n- Mirror latest NTA exam standard strictly from NCERT Class 11 & 12 syllabus with NCERT line traps, Statement I/II, and Match-the-Columns.${assertionRule}`;
+            }
+        }
 
         const { quizArray, missingCount } = await generateBatchedQuiz({
          totalCount: qCount,
