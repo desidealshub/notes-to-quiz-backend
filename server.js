@@ -2394,7 +2394,7 @@ app.post('/api/v1/pdf-papers', async (req, res) => {
             instituteName: xss(String(rawMeta.instituteName || '').slice(0, 120)),
             instituteSub: xss(String(rawMeta.instituteSub || '').slice(0, 180)),
             headerFont: ['serif', 'sans', 'hindi'].includes(rawMeta.headerFont) ? rawMeta.headerFont : 'serif',
-            testTitle: xss(String(rawMeta.testTitle || req.body.title || 'Untitled Paper').slice(0, 140)),
+            testTitle: xss(String(rawMeta.testTitle ?? '').slice(0, 140)),
             className: xss(String(rawMeta.className || req.body.className || '').slice(0, 80)),
             subjectName: xss(String(rawMeta.subjectName || req.body.subject || '').slice(0, 80)),
             fullMarks: xss(String(rawMeta.fullMarks || cleanQuestions.length).slice(0, 20)),
@@ -2441,7 +2441,7 @@ app.post('/api/v1/pdf-papers', async (req, res) => {
 
         await db.collection('users').doc(req.user.uid).collection('pdf_papers').doc(paperId).set({
             id: paperId,
-            title: cleanMeta.testTitle,
+            title: cleanMeta.testTitle || cleanMeta.subjectName || 'Untitled Paper',
             subject: cleanMeta.subjectName || 'General',
             className: cleanMeta.className,
             instituteName: cleanMeta.instituteName,
