@@ -541,7 +541,92 @@ function isFuzzyDuplicateQuestion(candidateTokens, candidateAns, existingMetaLis
     return false;
 }
 
+function isUnshufflableMcq(q) {
+    if (!q || (q.type && q.type !== 'single') || !q.options || typeof q.options !== 'object') return true;
+    const keys = ['A', 'B', 'C', 'D'];
+    const correctKey = String(q.correctAnswer || '').trim().toUpperCase();
+    if (!keys.includes(correctKey)) return true;
+    for (const k of keys) {
+        if (q.options[k] === undefined || q.options[k] === null || String(q.options[k]).trim() === '') return true;
+    }
+
+    const qText = String(q.question || '');
+    // Preserve official NTA Assertion-Reason / Statement order
+    if (/assertion\s*\(?a\)?|reason\s*\(?r\)?|अभिकथन|कथन\s*i\b/i.test(qText)) return true;
+
+    // Preserve questions containing positional options ("All of the above", "Both A and B", etc.)
+    const positionalRegex = /(all of the above|none of the above|all of these|none of these|both\s*\(?[a-d]\)?|both\s+statements|only\s*\(?[a-d]\)?|\([a-d]\)\s*(and|&|or|और|एवं|तथा|या)\s*\(?[a-d]\)?|उपर्युक्त|उपरोक्त|इनमें से सभी|इनमें से कोई नहीं|ये सभी|उक्त सभी|दोनों\s*\(?[a-d]\)?|^\s*(दोनों|सभी|कोई नहीं|both|none)\s*$|\b[a-d]\s*(और|एवं|तथा)\s*[a-d]\b)/i;
+    for (const k of keys) {
+        if (positionalRegex.test(String(q.options[k]))) return true;
+    }
+    return false;
+}
+
+function balanceMcqOptions(quizArray) {
+    if (!Array.isArray(quizArray) || quizArray.length === 0) return quizArray;
+    const keys = ['A', 'B', 'C', 'D'];
+    const counts = { A: 0, B: 0, C: 0, D: 0 };
+    const recent = [];
+
+    return quizArray.map((q) => {
+        if (isUnshufflableMcq(q)) {
+            const existingKey = String((q && q.correctAnswer) || '').trim().toUpperCase();
+            if (counts[existingKey] !== undefined) {
+                counts[existingKey]++;
+                recent.push(existingKey);
+                if (recent.length > 2) recent.shift();
+            }
+            return q;
+        }
+
+        const oldCorrect = String(q.correctAnswer).trim().toUpperCase();
+        const lastTwoSame = recent.length === 2 && recent[0] === recent[1];
+        const blockedLetter = lastTwoSame ? recent[1] : null;
+
+        // Pick from least-used letters (excluding blockedLetter) with random tie-break
+        const candidates = keys.filter((k) => k !== blockedLetter);
+        const minCount = Math.min(...candidates.map((k) => counts[k]));
+        const bestPool = candidates.filter((k) => counts[k] === minCount);
+        const targetKey = bestPool[Math.floor(Math.random() * bestPool.length)];
+
+        const correctVal = q.options[oldCorrect];
+        const distractors = keys.filter((k) => k !== oldCorrect).map((k) => q.options[k]);
+
+        // Fisher-Yates shuffle the 3 distractors
+        for (let i = distractors.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            [distractors[i], distractors[j]] = [distractors[j], distractors[i]];
+        }
+
+        const newOptions = {};
+        let dIdx = 0;
+        for (const k of keys) {
+            newOptions[k] = (k === targetKey) ? correctVal : distractors[dIdx++];
+        }
+
+        let updatedExp = q.explanation;
+        if (typeof updatedExp === 'string' && targetKey !== oldCorrect) {
+            updatedExp = updatedExp.replace(
+                new RegExp(`(Option|विकल्प)\\s*\\(?${oldCorrect}\\)?(?=[\\s.,:;!?)<]|$)`, 'gi'),
+                `$1 (${targetKey})`
+            );
+        }
+
+        counts[targetKey]++;
+        recent.push(targetKey);
+        if (recent.length > 2) recent.shift();
+
+        return {
+            ...q,
+            options: newOptions,
+            correctAnswer: targetKey,
+            explanation: updatedExp
+        };
+    });
+}
+
 function splitIntoBatches(totalCount, maxPerBatch = 25) {
+
     const total = Math.max(1, Number(totalCount) || 10);
     if (total <= maxPerBatch) return [total];
     const numBatches = Math.ceil(total / maxPerBatch);
@@ -701,7 +786,8 @@ async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, skipDedup = f
         throw firstError || new Error("AI could not generate enough questions. Credits have been refunded.");
     }
 
-    const finalQuiz = merged.slice(0, totalCount);
+        const rawFinalQuiz = merged.slice(0, totalCount);
+    const finalQuiz = skipDedup ? rawFinalQuiz : balanceMcqOptions(rawFinalQuiz);
     return { quizArray: finalQuiz, missingCount: Math.max(0, totalCount - finalQuiz.length) };
 }
 // ==========================================
