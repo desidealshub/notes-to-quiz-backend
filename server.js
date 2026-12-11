@@ -162,8 +162,16 @@ const aiLimiter = rateLimit({
 app.use('/api/v1/generate-quiz', aiLimiter);
 app.use('/api/v1/generate-custom-test', aiLimiter);
 app.use('/api/v1/create-class', aiLimiter);
-app.use('/api/v1/chat-tutor', aiLimiter);
-app.use('/api/v1/extract-header', aiLimiter);
+app.use('/api/v1/chat-tutor', aiLimiter);app.use('/api/v1/extract-header', aiLimiter);
+
+const explanationLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 45, // Supports pushing multiple 100-Q papers (4 batches of 25 each) without false 429
+    message: { success: false, error: "⏳ Too many explanation requests. Please wait a few minutes." },
+    standardHeaders: true,
+    legacyHeaders: false
+});
+app.use('/api/v1/generate-explanations', explanationLimiter);
 
 // 🛡️ STRICT COUPON BRUTE-FORCE LIMITER (Max 10 attempts per 15 mins per IP)
 const couponLimiter = rateLimit({
@@ -2574,9 +2582,82 @@ app.delete('/api/v1/pdf-papers/:paperId', async (req, res) => {
 });
 
 // =======================================================================
-// 🚀 2.D PUBLISH EDITED PDF PAPER TO ONLINE CLASS (0 EXTRA CREDITS!)
+// 💡 2.C.2 LAZY AI EXPLANATIONS GENERATOR (25-Q BATCHES ON PUSH ONLINE)
+// Isolated strictly for PDF Studio — zero impact on notestoquiz.in
 // =======================================================================
-app.post('/api/v1/publish-ready-test', async (req, res) => {
+app.post('/api/v1/generate-explanations', async (req, res) => {
+    try {
+        const access = await assertPdfStudioAccess(req);
+        if (!access.ok) return res.status(access.status).json({ success: false, error: access.error });
+
+        const rawItems = Array.isArray(req.body.questions) ? req.body.questions : [];
+        if (rawItems.length === 0) {
+            return res.status(400).json({ success: false, error: "No questions provided for explanation." });
+        }
+        if (rawItems.length > 25) {
+            return res.status(400).json({ success: false, error: "Maximum 25 questions allowed per explanation batch." });
+        }
+
+        const safeSubject = xss(String(req.body.subject || 'General').slice(0, 80));
+        const batchInput = rawItems.map((item) => {
+            const opts = (item && item.options && typeof item.options === 'object') ? item.options : {};
+            const ansKey = String((item && item.correctAnswer) || 'A').trim().toUpperCase().slice(0, 15);
+            return {
+                index: Number(item.index),
+                question: String((item && item.question) || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 700),
+                options: {
+                    A: String(opts.A || '').trim().slice(0, 220),
+                    B: String(opts.B || '').trim().slice(0, 220),
+                    C: String(opts.C || '').trim().slice(0, 220),
+                    D: String(opts.D || '').trim().slice(0, 220)
+                },
+                correctAnswer: ansKey
+            };
+        }).filter((it) => Number.isInteger(it.index) && it.index >= 0 && it.question.length > 0);
+
+        if (batchInput.length === 0) {
+            return res.status(400).json({ success: false, error: "No valid questions in batch." });
+        }
+
+        const prompt = `You are a friendly Indian coaching teacher writing clear, student-friendly solutions for an online mock test (Subject: "${safeSubject}").
+        Below is a JSON list of MCQs with their FINAL teacher-approved correct answers.
+
+        QUESTIONS JSON:
+        ${JSON.stringify(batchInput)}
+
+        STRICT RULES:
+        1. STRICT LANGUAGE MATCH: Write each explanation strictly in the EXACT SAME language & script as its question (pure Devanagari Hindi for Hindi/Sanskrit questions; clear English for English questions).
+        2. RESPECT TEACHER'S ANSWER: Explain why the given 'correctAnswer' is right using its actual concept, formula, or value. NEVER write option letters like "Option B" or "विकल्प (B)".
+        3. SIMPLE COACHING FORMAT: Use 2 to 3 short, easy-to-understand bullet points using HTML (<b> for key terms, <ul><li>...</li></ul> or <br> for line breaks). NEVER use Markdown (** or __).
+        4. MATH/SCIENCE FORMULAS: Use single '$' LaTeX ONLY for real formulas/fractions/subscripts (double-escape backslashes in JSON like $\\\\frac{1}{2}$). Keep plain numbers/units as plain text.
+        5. PURE JSON OUTPUT: Return ONLY a raw JSON array matching every input 'index' exactly (start with '[' and end with ']'):
+        [
+          { "index": 0, "explanation": "<ul><li><b>मुख्य सूत्र:</b> ...</li><li><b>निष्कर्ष:</b> ...</li></ul>" }
+        ]`;
+
+        const response = await generateAIContent([{ text: prompt }], true, { route: 'custom_pdf', uid: req.user.uid });
+        const parsed = safeJSONParse(response.text);
+        if (!Array.isArray(parsed)) {
+            throw new Error("AI returned invalid explanation format.");
+        }
+
+        const explanations = parsed
+            .filter((it) => it && Number.isInteger(Number(it.index)) && typeof it.explanation === 'string')
+            .map((it) => ({
+                index: Number(it.index),
+                explanation: sanitizeExamRichText(it.explanation, 2500)
+            }));
+
+        res.status(200).json({ success: true, explanations });
+    } catch (error) {
+        console.error("🚨 Generate Explanations Error:", error.message || error);
+        res.status(500).json({ success: false, error: error.message || "Failed to generate explanations. Please retry." });
+    }
+});
+
+// =======================================================================
+// 🚀 2.D PUBLISH EDITED PDF PAPER TO ONLINE CLASS (0 EXTRA CREDITS!)
+// =======================================================================app.post('/api/v1/publish-ready-test', async (req, res) => {
     try {
         if (!req.user || req.user.uid === 'guest_user') {
             return res.status(401).json({ success: false, error: "Please log in to publish to your class." });
