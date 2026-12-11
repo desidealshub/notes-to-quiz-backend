@@ -673,7 +673,32 @@ function buildMarkFilterInstruction(markFilter) {
     return '';
 }
 
-async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, skipDedup = false, allowPartial = false, forceSequential = false, excludeQuestions = [], aiMeta = {}, buildBatchParts }) {
+function shuffleQuizQuestions(quizArray) {
+    if (!Array.isArray(quizArray) || quizArray.length <= 1) return quizArray;
+
+    // Clean any accidental old question number prefixes (e.g. "14. " or "Q.5) ") from OCR without touching years like 1947
+    const cleaned = quizArray.map((q) => {
+        if (!q || typeof q.question !== 'string') return q;
+        const stripped = q.question.replace(/^\s*(?:(?:Q|Que|प्रश्न)\s*\.?\s*\d{1,3}\s*[.):\-]\s*|\d{1,3}\s*[.)]\s+)/i, '').trim();
+        return stripped ? { ...q, question: stripped } : q;
+    });
+
+    // Guard: Do NOT scramble linked comprehension/passage question sets
+    const hasLinkedPassage = cleaned.some((q) =>
+        /(read the (?:following |above )?passage|based on the (?:above|given) (?:passage|paragraph|data|case)|in the above question|गद्यांश|पद्यांश|अनुच्छेद को पढ़|उपर्युक्त (?:गद्यांश|प्रश्न))/i.test(String((q && q.question) || ''))
+    );
+    if (hasLinkedPassage) return cleaned;
+
+    // True unbiased Fisher-Yates shuffle
+    const arr = cleaned.slice();
+    for (let i = arr.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr;
+}
+
+async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, skipDedup = false, allowPartial = false, forceSequential = false, shuffleQuestions = false, excludeQuestions = [], aiMeta = {}, buildBatchParts }) {
     const startedAt = Date.now();
     const effectiveBatchSize = totalCount > 100 ? Math.max(maxPerBatch, 30) : maxPerBatch;
     const batchSizes = splitIntoBatches(totalCount, effectiveBatchSize);
@@ -829,7 +854,8 @@ async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, skipDedup = f
         );
     }
         const rawFinalQuiz = merged.slice(0, totalCount);
-    const finalQuiz = skipDedup ? rawFinalQuiz : balanceMcqOptions(rawFinalQuiz);
+    const balancedQuiz = (skipDedup && !shuffleQuestions) ? rawFinalQuiz : balanceMcqOptions(rawFinalQuiz);
+    const finalQuiz = shuffleQuestions ? shuffleQuizQuestions(balancedQuiz) : balancedQuiz;
     return { quizArray: finalQuiz, missingCount: Math.max(0, totalCount - finalQuiz.length) };
 }
 // ==========================================
@@ -1610,6 +1636,7 @@ app.post('/api/v1/generate-quiz', upload.array('files', 5), async (req, res) => 
          maxPerBatch: 25,
          allowPartial: markFilter !== 'all',
          forceSequential: markFilter !== 'all',
+         shuffleQuestions: true,
          aiMeta: { route: 'scan_notes', uid: userId },
          buildBatchParts: ({ batchCount, focusDirective }) => {
                 const scanToneRule = (difficulty === 'hard')
@@ -2172,6 +2199,7 @@ app.post('/api/v1/create-class', upload.array('files', 6), async (req, res) => {
          skipDedup: mode === 'manual-key' && classMarkFilter === 'all',
          allowPartial: classMarkFilter !== 'all',
          forceSequential: classMarkFilter !== 'all',
+         shuffleQuestions: true,
          aiMeta: { route: 'create_class', uid: userId },
          buildBatchParts: ({ batchCount, startQ, endQ, focusDirective }) => {
                 let prompt = "";
