@@ -647,11 +647,36 @@ function splitIntoBatches(totalCount, maxPerBatch = 25) {
     return batches;
 }
 
-async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, skipDedup = false, excludeQuestions = [], aiMeta = {}, buildBatchParts }) {
+function normalizeMarkFilter(raw) {
+    const v = String(raw || 'all').trim().toLowerCase();
+    return ['all', 'only_ticked', 'skip_crossed'].includes(v) ? v : 'all';
+}
+
+function buildMarkFilterInstruction(markFilter) {
+    if (markFilter === 'only_ticked') {
+        return `\n🎯 STRICT VISUAL MARK FILTER (ONLY TICKED ✓ QUESTIONS — CROSS ✗ ALWAYS WINS):
+- Carefully inspect the uploaded image(s)/PDF visually for hand-drawn or printed marks next to each question/line.
+- INCLUDE ONLY questions/items that have a clear TICK / CHECKMARK (✓, ✔, right-mark) beside them.
+- CONFLICT OVERRIDE RULE (HIGHEST PRIORITY): If a question has BOTH a tick (✓) AND a cross/cut mark (✗, ✘, X, or struck-through line) anywhere beside or over it, THE CROSS ALWAYS WINS — STRICTLY SKIP THAT QUESTION.
+- STRICTLY IGNORE all unmarked (unticked) questions and all crossed (✗ / X) questions.
+- FAITHFUL EXTRACTION: If the uploaded pages already contain pre-written MCQs (like an old question paper/question bank), extract those exact ticked MCQs faithfully (clean OCR text, keep original options & correct answer). If the pages are study notes, create MCQs strictly from the ticked points only.
+- NEVER PAD OR INVENT: If fewer eligible ticked questions exist on the uploaded pages than requested, return ONLY the exact eligible ticked questions found (even if fewer than requested). NEVER include unticked/crossed questions or invent extra questions to reach the target count.`;
+    }
+    if (markFilter === 'skip_crossed') {
+        return `\n🚫 STRICT VISUAL MARK FILTER (SKIP ALL CROSSED ✗ / X QUESTIONS — CROSS ALWAYS WINS):
+- Carefully inspect the uploaded image(s)/PDF visually for hand-drawn or printed cross marks (✗, ✘, X) or struck-through lines next to/over questions.
+- STRICTLY SKIP every question/item that has a cross (✗ / X) beside it or is struck through — EVEN IF it also has a tick (✓) mark next to it (cross ALWAYS overrides tick).
+- Include/generate questions ONLY from the remaining non-crossed questions/content on the pages.
+- FAITHFUL EXTRACTION: If the uploaded pages already contain pre-written MCQs (like an old question paper/question bank), extract the eligible non-crossed MCQs faithfully. If they are notes, create MCQs strictly from the non-crossed content.
+- NEVER PAD WITH CROSSED ITEMS: If fewer non-crossed questions exist than requested, return ONLY the eligible non-crossed questions — NEVER include any crossed (✗ / X) question to reach the target count.`;
+    }
+    return '';
+}
+
+async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, skipDedup = false, allowPartial = false, forceSequential = false, excludeQuestions = [], aiMeta = {}, buildBatchParts }) {
     const startedAt = Date.now();
     const effectiveBatchSize = totalCount > 100 ? Math.max(maxPerBatch, 30) : maxPerBatch;
     const batchSizes = splitIntoBatches(totalCount, effectiveBatchSize);
-
     const seenKeys = new Set();
     const existingMetaList = [];
     const preExcludedStems = [];
@@ -713,10 +738,10 @@ async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, skipDedup = f
         return `\n🚫 STRICT ANTI-DUPLICATE LIST (Already exists — DO NOT repeat, rephrase, or test the same fact/formula again): ${items.join(' | ')}`;
     };
 
-    // Add +3 buffer per batch (when !skipDedup) so dedup drops never cause 98/100 shortfalls
+    // Add +3 buffer per batch (when !skipDedup && !allowPartial) so dedup drops never cause 98/100 shortfalls
     let runningStart = 1;
     const specs = batchSizes.map((targetBatchCount, idx) => {
-        const buffer = skipDedup ? 0 : (targetBatchCount >= 10 ? 3 : 2);
+        const buffer = (skipDedup || allowPartial) ? 0 : (targetBatchCount >= 10 ? 3 : 2);
         const askCount = Math.min(32, targetBatchCount + buffer);
         const spec = {
             batchIndex: idx,
@@ -724,20 +749,20 @@ async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, skipDedup = f
             batchCount: askCount,
             startQ: runningStart,
             endQ: runningStart + targetBatchCount - 1,
-            focusDirective: batchSizes.length > 1 ? BATCH_FOCUS_DIRECTIVES[idx % BATCH_FOCUS_DIRECTIVES.length] : ''
+            focusDirective: (batchSizes.length > 1 && !allowPartial) ? BATCH_FOCUS_DIRECTIVES[idx % BATCH_FOCUS_DIRECTIVES.length] : ''
         };
         runningStart = spec.endQ + 1;
         return spec;
     });
 
-    // Hybrid execution: <= 2 batches run sequential; 3+ batches (60-150 Qs) run in waves of 2
-    // Finishes 100 Qs in ~36-42s (well under Cloudflare 100s) leaving 40s+ for refill passes!
-    const waveSize = specs.length <= 2 ? 1 : 2;
+    // Hybrid execution: <= 2 batches (or mark-filtered scans) run sequential; 3+ batches run in waves of 2
+    const waveSize = (forceSequential || specs.length <= 2) ? 1 : 2;
     for (let w = 0; w < specs.length; w += waveSize) {
         if (merged.length >= totalCount) break;
         const wave = specs.slice(w, w + waveSize);
         const avoidDirective = buildAvoidText();
 
+        let prevCount = merged.length;
         const settled = await Promise.allSettled(wave.map(async (spec, localIdx) => {
             if (localIdx > 0) await new Promise((r) => setTimeout(r, 350));
             const parts = buildBatchParts({
@@ -746,7 +771,10 @@ async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, skipDedup = f
             });
             const response = await generateAIContent(parts, true, aiMeta);
             const arr = safeJSONParse(response.text);
-            if (!Array.isArray(arr) || arr.length === 0) {
+            if (!Array.isArray(arr)) {
+                throw new Error(`Batch ${spec.batchIndex + 1} returned invalid format`);
+            }
+            if (arr.length === 0 && !allowPartial) {
                 throw new Error(`Batch ${spec.batchIndex + 1} returned empty array`);
             }
             return arr;
@@ -759,11 +787,14 @@ async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, skipDedup = f
                 console.warn(`⚠️ Batch wave failed:`, result.reason?.message || result.reason);
             }
         });
+
+        // In mark-filter mode, if a batch found 0 new eligible questions, stop early (all ticked/valid Qs extracted!)
+        if (allowPartial && merged.length === prevCount) break;
     }
 
-    // 🔁 STRICT AUTO-REFILL LOOP (Always has 40s+ budget left now — guarantees 100/100!)
+    // 🔁 STRICT AUTO-REFILL LOOP (Skipped in mark-filter mode so AI never pads unticked/crossed Qs!)
     let refillPass = 0;
-    while (!skipDedup && merged.length < totalCount && refillPass < 2) {
+    while (!skipDedup && !allowPartial && merged.length < totalCount && refillPass < 2) {
         if ((Date.now() - startedAt) > 84000) {
             console.warn(`⏱️ Skipping refill pass ${refillPass + 1} to stay inside Cloudflare 100s timeout.`);
             break;
@@ -789,11 +820,14 @@ async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, skipDedup = f
         }
     }
 
-    const minAcceptable = Math.max(1, Math.ceil(totalCount * 0.5));
+    const minAcceptable = allowPartial ? 1 : Math.max(1, Math.ceil(totalCount * 0.5));
     if (merged.length < minAcceptable) {
-        throw firstError || new Error("AI could not generate enough questions. Credits have been refunded.");
+        throw firstError || new Error(
+            allowPartial
+                ? "No matching marked questions were found on the uploaded pages. Credits have been refunded."
+                : "AI could not generate enough questions. Credits have been refunded."
+        );
     }
-
         const rawFinalQuiz = merged.slice(0, totalCount);
     const finalQuiz = skipDedup ? rawFinalQuiz : balanceMcqOptions(rawFinalQuiz);
     return { quizArray: finalQuiz, missingCount: Math.max(0, totalCount - finalQuiz.length) };
@@ -1489,7 +1523,8 @@ app.post('/api/v1/generate-quiz', upload.array('files', 5), async (req, res) => 
         const difficulty = ['easy', 'medium', 'hard'].includes(String(config.difficulty || '').toLowerCase())
             ? String(config.difficulty).toLowerCase()
             : 'medium';
-
+        const markFilter = normalizeMarkFilter(config.markFilter);
+        const markFilterInstruction = buildMarkFilterInstruction(markFilter);
         let qCount = Number(config.questionCount);
         if (!Number.isFinite(qCount) || qCount < 1) qCount = 10;
         qCount = Math.max(1, Math.min(150, Math.floor(qCount)));
@@ -1573,6 +1608,8 @@ app.post('/api/v1/generate-quiz', upload.array('files', 5), async (req, res) => 
         const { quizArray, missingCount } = await generateBatchedQuiz({
          totalCount: qCount,
          maxPerBatch: 25,
+         allowPartial: markFilter !== 'all',
+         forceSequential: markFilter !== 'all',
          aiMeta: { route: 'scan_notes', uid: userId },
          buildBatchParts: ({ batchCount, focusDirective }) => {
                 const scanToneRule = (difficulty === 'hard')
@@ -1581,11 +1618,17 @@ app.post('/api/v1/generate-quiz', upload.array('files', 5), async (req, res) => 
                 - Keep EVERY question crisp, natural, and short (1 line, 6–16 words max). NEVER stuff two questions into one sentence and NEVER use robotic phrases like "In the given chart/image, which..." when a direct question works better.
                 - Keep options (A, B, C, D) concise (1–6 words max). Match the language of the uploaded notes naturally.`;
 
+                const qtyPhrase = markFilter !== 'all'
+                    ? `up to ${batchCount} clean, accurate MCQs strictly obeying the Visual Mark Filter below`
+                    : `exactly ${batchCount} clean, accurate MCQs testing them`;
+
                 const prompt = `You are a skilled and practical Indian teacher. Analyze the attached image/file carefully.
-                YOUR TASK: Extract the core facts, topics, formulas, or items from these notes and generate exactly ${batchCount} clean, accurate MCQs testing them.
+                YOUR TASK: Extract/generate ${qtyPhrase}.
+                ${markFilterInstruction}
                 ${scanToneRule}
                 Subject context: "${finalSubject}"
-                ${focusDirective}${academicLevel && academicLevel.toLowerCase() !== 'general' ? personaBlock : `Difficulty: ${difficulty}.`}
+                ${focusDirective}
+                ${academicLevel && academicLevel.toLowerCase() !== 'general' ? personaBlock : `Difficulty: ${difficulty}.`}
                 ${(() => {
                     let skipScanExp = false;
                     try {
@@ -2060,7 +2103,9 @@ app.post('/api/v1/create-class', upload.array('files', 6), async (req, res) => {
                 return res.status(400).json({ success: false, error: "Invalid class configuration." });
             }
         }
-        const { className, duration, expiryHours, requireBatch, requireRoll, requirePhone, mode, questionCount, maxStudents, allowedRolls, fee } = config;
+        const { className, duration, expiryHours, requireBatch, requireRoll, requirePhone, mode, questionCount, maxStudents, allowedRolls, fee, markFilter: rawClassMarkFilter } = config;
+        const classMarkFilter = normalizeMarkFilter(rawClassMarkFilter);
+        const classMarkInstruction = buildMarkFilterInstruction(classMarkFilter);
         const safeDuration = Math.max(5, Math.min(240, Math.floor(Number(duration) || 30)));
         const capacity = Math.max(1, Math.min(500, Math.floor(Number(maxStudents) || 50)));
         const safeExpiryHours = Math.max(1, Math.min(168, Number(expiryHours) || 24));
@@ -2124,19 +2169,30 @@ app.post('/api/v1/create-class', upload.array('files', 6), async (req, res) => {
         const { quizArray, missingCount } = await generateBatchedQuiz({
          totalCount: qCount,
          maxPerBatch: 25,
-         skipDedup: mode === 'manual-key',
+         skipDedup: mode === 'manual-key' && classMarkFilter === 'all',
+         allowPartial: classMarkFilter !== 'all',
+         forceSequential: classMarkFilter !== 'all',
          aiMeta: { route: 'create_class', uid: userId },
          buildBatchParts: ({ batchCount, startQ, endQ, focusDirective }) => {
                 let prompt = "";
                 if (mode === 'manual-key') {
+                    const rangeLine = classMarkFilter !== 'all'
+                        ? `Extract up to ${batchCount} eligible questions obeying the Visual Mark Filter below in order, and assign the correct answer EXACTLY as provided in the uploaded Answer Key.`
+                        : `Extract ONLY questions numbered ${startQ} through ${endQ} (total ${batchCount} questions) in exact order, and assign the correct answer EXACTLY as provided in the uploaded Answer Key.`;
                     prompt = `You are a strict data extraction bot. The attached files contain a Question Paper and an Answer Key.
-                    CRITICAL INSTRUCTION: Extract ONLY questions numbered ${startQ} through ${endQ} (total ${batchCount} questions) in exact order, and assign the correct answer EXACTLY as provided in the uploaded Answer Key.
+                    CRITICAL INSTRUCTION: ${rangeLine}
+                    ${classMarkInstruction}
+                    ${focusDirective}
                     DO NOT use your own AI knowledge to solve the questions. ONLY follow the teacher's uploaded answer key. If an explanation is missing, write "Answer per official key."
                     WARNING: DO NOT use markdown formatting inside JSON.
                     Return ONLY a raw JSON array: [ { "type": "single", "question": "Q", "options": { "A": "1", "B": "2", "C": "3", "D": "4" }, "correctAnswer": "A", "explanation": "Exp" } ]`;
                 } else {
+                    const countLine = classMarkFilter !== 'all'
+                        ? `Generate/extract up to ${batchCount} MCQs STRICTLY obeying the Visual Mark Filter below.`
+                        : `Generate exactly ${batchCount} multiple choice questions (MCQs) STRICTLY based on this content.`;
                     prompt = `You are an expert academic examiner. Analyze the attached study notes/files.
-                    Generate exactly ${batchCount} multiple choice questions (MCQs) STRICTLY based on this content.
+                    ${countLine}
+                    ${classMarkInstruction}
                     ${focusDirective}
                     ${strictNegativeRules}
                     Return ONLY a raw JSON array: [ { "type": "single", "question": "Q", "options": { "A": "1", "B": "2", "C": "3", "D": "4" }, "correctAnswer": "A", "explanation": "Exp" } ]`;
