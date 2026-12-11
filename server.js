@@ -2657,7 +2657,8 @@ app.post('/api/v1/generate-explanations', async (req, res) => {
 
 // =======================================================================
 // 🚀 2.D PUBLISH EDITED PDF PAPER TO ONLINE CLASS (0 EXTRA CREDITS!)
-// =======================================================================app.post('/api/v1/publish-ready-test', async (req, res) => {
+// =======================================================================
+app.post('/api/v1/publish-ready-test', async (req, res) => {
     try {
         if (!req.user || req.user.uid === 'guest_user') {
             return res.status(401).json({ success: false, error: "Please log in to publish to your class." });
