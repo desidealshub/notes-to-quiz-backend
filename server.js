@@ -1182,21 +1182,21 @@ app.post('/api/v1/create-ppt-addon-order', async (req, res) => {
         }
 
         const order = await razorpay.orders.create({
-            amount: 100 * 100, // Strictly ₹100 lifetime server-side
+            amount: 149 * 100, // Strictly ₹149 lifetime server-side
             currency: 'INR',
             receipt: `ppt_${Date.now()}`,
             notes: {
                 uid,
                 userEmail: req.user.email || uData.email || '',
                 addonType: 'ppt_export_100',
-                originalPlan: '100'
+                originalPlan: '149'
             }
         });
 
         res.status(200).json({ success: true, order });
     } catch (error) {
         console.error("🚨 Create PPT Add-On Order Error:", error);
-        res.status(500).json({ success: false, error: "Could not create ₹100 PPT add-on order." });
+        res.status(500).json({ success: false, error: "Could not create ₹149 PPT add-on order." });
     }
 });
 
@@ -1252,8 +1252,8 @@ app.post('/api/v1/verify-ppt-addon-payment', async (req, res) => {
                 originalPlan: 149,
                 planName: 'Smartboard PPT Export Add-On',
                 addonType: 'ppt_export_100',
-                amountPaid: Number(rzpOrder.amount || 10000) / 100,
-                couponUsed: 'ADDON_PPT_100',
+                amountPaid: Number(rzpOrder.amount || 14900) / 100,
+                couponUsed: 'ADDON_PPT_149',
                 razorpay_order_id,
                 razorpay_payment_id,
                 source: 'app_verify',
@@ -1951,7 +1951,7 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
                 if (userPlan === 'Institute') maxAllowedQs = 150;
 
                 if (qCount > maxAllowedQs) throw new Error(`Plan Limit Exceeded! Your current plan (${userPlan}) allows a maximum of ${maxAllowedQs} questions per test. Please upgrade.`);
-                requiredCredits = allowTopUpMin ? Math.max(1, Math.ceil(qCount * 1)) : Math.max(5, Math.ceil(qCount * 1));
+                requiredCredits = allowTopUpMin ? Math.max(creditPerQ, Math.ceil(qCount * creditPerQ)) : Math.max(5, Math.ceil(qCount * creditPerQ));
                 if (currentCredits < requiredCredits) throw new Error(`Insufficient credits! Aapke paas ${currentCredits} credits hain.`);
 
                 finalRemainingCredits = currentCredits - requiredCredits;
@@ -4842,11 +4842,11 @@ app.post('/api/razorpay-webhook', async (req, res) => {
                 transaction.set(payDocRef, {
                     uid,
                     email: notes.userEmail || '',
-                    originalPlan: 100,
+                    originalPlan: 149,
                     planName: 'Smartboard PPT Export Add-On',
                     addonType: 'ppt_export_100',
-                    amountPaid: actualPaidRupees || 100,
-                    couponUsed: 'ADDON_PPT_100',
+                    amountPaid: actualPaidRupees || 149,
+                    couponUsed: 'ADDON_PPT_149',
                     razorpay_order_id: orderId,
                     razorpay_payment_id: paymentId,
                     source: 'webhook',
