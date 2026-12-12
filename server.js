@@ -252,7 +252,7 @@ async function assertDailyAiBudgetSafe() {
     try {
         const snap = await db.collection('ai_usage_daily').doc(todayIST).get();
         const d = snap.exists ? (snap.data() || {}) : {};
-        const estInr = ((Number(d.inputTokens || 0) / 1000000) * 26) + ((Number(d.outputTokens || 0) / 1000000) * 215);
+        const estInr = ((Number(d.inputTokens || 0) / 1000000) * 42) + ((Number(d.outputTokens || 0) / 1000000) * 351);
         _aiSpendCache = { checkedAt: Date.now(), todayInr: estInr, dayKey: todayIST };
         if (estInr >= maxDailyInr) {
             console.error(`🚨 DAILY AI SPEND KILL-SWITCH HIT: ₹${estInr.toFixed(2)} >= ₹${maxDailyInr}`);
@@ -1160,7 +1160,120 @@ app.post('/api/v1/verify-addon-payment', async (req, res) => {
     }
 });
 
-// ✨ AI PHOTO-TO-EDITABLE-HEADER CLONER (EXTRACTS CLEAN TEXT, LAYOUT & LOGO BOX)
+// =======================================================================
+// 📽️ ONE-TIME ₹100 LIFETIME SMARTBOARD PPT EXPORT ADD-ON
+// Strictly for ₹199 Elite & ₹499 Institute users — Verified per UID
+// =======================================================================
+app.post('/api/v1/create-ppt-addon-order', async (req, res) => {
+    try {
+        if (!req.user || req.user.uid === 'guest_user') {
+            return res.status(401).json({ success: false, error: "Please log in first." });
+        }
+        const uid = req.user.uid;
+        const userDoc = await db.collection('users').doc(uid).get();
+        const uData = userDoc.exists ? (userDoc.data() || {}) : {};
+        const plan = String(uData.plan || 'Free').trim();
+
+        if (plan !== 'Elite' && plan !== 'Institute' && uid !== 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2') {
+            return res.status(403).json({ success: false, error: "PPT Export Add-On requires ₹199 Elite or ₹499 Institute plan." });
+        }
+        if (uData.pptAddonUnlocked === true) {
+            return res.status(200).json({ success: true, alreadyUnlocked: true });
+        }
+
+        const order = await razorpay.orders.create({
+            amount: 100 * 100, // Strictly ₹100 lifetime server-side
+            currency: 'INR',
+            receipt: `ppt_${Date.now()}`,
+            notes: {
+                uid,
+                userEmail: req.user.email || uData.email || '',
+                addonType: 'ppt_export_100',
+                originalPlan: '100'
+            }
+        });
+
+        res.status(200).json({ success: true, order });
+    } catch (error) {
+        console.error("🚨 Create PPT Add-On Order Error:", error);
+        res.status(500).json({ success: false, error: "Could not create ₹100 PPT add-on order." });
+    }
+});
+
+app.post('/api/v1/verify-ppt-addon-payment', async (req, res) => {
+    try {
+        if (!req.user || req.user.uid === 'guest_user') {
+            return res.status(401).json({ success: false, error: "Please log in first." });
+        }
+        const uid = req.user.uid;
+        const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body || {};
+        if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+            return res.status(400).json({ success: false, error: "Missing payment verification fields." });
+        }
+
+        const expectedSig = crypto
+            .createHmac('sha256', process.env.RAZORPAY_SECRET)
+            .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+            .digest('hex');
+
+        const sigBuf = Buffer.from(String(razorpay_signature), 'utf8');
+        const expBuf = Buffer.from(expectedSig, 'utf8');
+        if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+            return res.status(400).json({ success: false, error: "Invalid payment signature." });
+        }
+
+        const [rzpOrder, rzpPayment] = await Promise.all([
+            razorpay.orders.fetch(razorpay_order_id),
+            razorpay.payments.fetch(razorpay_payment_id)
+        ]);
+        const notes = (rzpOrder && rzpOrder.notes) ? rzpOrder.notes : {};
+        if (!rzpOrder || !rzpPayment || rzpPayment.order_id !== razorpay_order_id || (rzpPayment.status !== 'captured' && rzpPayment.status !== 'authorized')) {
+            return res.status(400).json({ success: false, error: "Payment is not completed." });
+        }
+        if (Number(rzpPayment.amount) < Number(rzpOrder.amount)) {
+            return res.status(400).json({ success: false, error: "Paid amount mismatch." });
+        }
+        if (notes.uid !== uid || notes.addonType !== 'ppt_export_100') {
+            return res.status(403).json({ success: false, error: "Order mismatch detected." });
+        }
+
+        const payDocRef = db.collection('successful_payments').doc(String(razorpay_payment_id));
+        const userRef = db.collection('users').doc(uid);
+
+        await db.runTransaction(async (transaction) => {
+            const existing = await transaction.get(payDocRef);
+            if (existing.exists) {
+                transaction.set(userRef, { pptAddonUnlocked: true }, { merge: true });
+                return;
+            }
+            transaction.set(payDocRef, {
+                uid,
+                email: req.user.email || notes.userEmail || '',
+                originalPlan: 149,
+                planName: 'Smartboard PPT Export Add-On',
+                addonType: 'ppt_export_100',
+                amountPaid: Number(rzpOrder.amount || 10000) / 100,
+                couponUsed: 'ADDON_PPT_100',
+                razorpay_order_id,
+                razorpay_payment_id,
+                source: 'app_verify',
+                timestamp: admin.firestore.FieldValue.serverTimestamp()
+            });
+            transaction.set(userRef, {
+                pptAddonUnlocked: true,
+                pptAddonPaymentId: razorpay_payment_id,
+                lastUpdated: admin.firestore.FieldValue.serverTimestamp()
+            }, { merge: true });
+        });
+
+        res.status(200).json({ success: true, unlocked: true });
+    } catch (error) {
+        console.error("🚨 Verify PPT Add-On Payment Error:", error);
+        res.status(500).json({ success: false, error: "Verification failed. If money was deducted, PPT export unlocks automatically." });
+    }
+});
+
+// ✨ AI PHOTO-TO-EDITABLE-HEADER CLONER (EXTRACTS CLEAN TEXT, LAYOUT & LOGO BOX + 10/DAY UID QUOTA)
 app.post('/api/v1/extract-header', upload.single('file'), async (req, res) => {
     try {
         if (!req.user || req.user.uid === 'guest_user') {
@@ -1169,14 +1282,6 @@ app.post('/api/v1/extract-header', upload.single('file'), async (req, res) => {
         const uid = req.user.uid;
         const isSuper = (uid === 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2' && req.user.email === 'shishirk0401@gmail.com');
 
-        if (!isSuper) {
-            const uDoc = await db.collection('users').doc(uid).get();
-            const uData = uDoc.exists ? (uDoc.data() || {}) : {};
-            if (uData.brandingAddonUnlocked !== true) {
-                return res.status(403).json({ success: false, error: "🔒 Unlock the ₹50 Custom Header & Watermark Add-On first." });
-            }
-        }
-
         if (!req.file || !req.file.buffer) {
             return res.status(400).json({ success: false, error: "Please upload a header photo." });
         }
@@ -1184,6 +1289,25 @@ app.post('/api/v1/extract-header', upload.single('file'), async (req, res) => {
             return res.status(400).json({ success: false, error: "Only JPG, PNG, or WEBP header photos are allowed." });
         }
 
+        if (!isSuper) {
+            const todayIST = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+            const userRef = db.collection('users').doc(uid);
+            await db.runTransaction(async (transaction) => {
+                const uDoc = await transaction.get(userRef);
+                const uData = uDoc.exists ? (uDoc.data() || {}) : {};
+                if (uData.brandingAddonUnlocked !== true) {
+                    throw new Error("BRANDING_LOCKED");
+                }
+                const usedToday = (uData.headerScanDate === todayIST) ? (Number(uData.headerScanCount) || 0) : 0;
+                if (usedToday >= 10) {
+                    throw new Error("HEADER_DAILY_LIMIT");
+                }
+                transaction.set(userRef, {
+                    headerScanDate: todayIST,
+                    headerScanCount: usedToday + 1
+                }, { merge: true });
+            });
+        }
         const prompt = `You are a precision OCR and Indian coaching question-paper layout analyzer.
         Analyze the uploaded photo of a school/coaching question paper header (ignore phone bezels, shadows, camera watermarks like "realme", and questions below the header).
         Extract the exact header elements into a SINGLE pure JSON object (NO markdown, NO array):
@@ -1232,6 +1356,12 @@ app.post('/api/v1/extract-header', upload.single('file'), async (req, res) => {
 
         res.status(200).json({ success: true, header });
     } catch (error) {
+        if (error.message === "BRANDING_LOCKED") {
+            return res.status(403).json({ success: false, error: "🔒 Unlock the ₹50 Custom Header & Watermark Add-On first." });
+        }
+        if (error.message === "HEADER_DAILY_LIMIT") {
+            return res.status(429).json({ success: false, error: "Daily limit (10 header scans/day) reached. Try again tomorrow." });
+        }
         console.error("🚨 Extract Header Error:", error);
         res.status(500).json({ success: false, error: "Could not read header from this photo. Try a clearer crop." });
     }
@@ -1545,12 +1675,17 @@ app.post('/api/v1/generate-quiz', upload.array('files', 5), async (req, res) => 
 
         const cleanStr = (v, max) => String(v || '').replace(/[\r\n`{}[\]]+/g, ' ').trim().slice(0, max);
         const subject = cleanStr(config.subject, 80);
+
         const academicLevel = cleanStr(config.academicLevel, 40) || 'general';
         const difficulty = ['easy', 'medium', 'hard'].includes(String(config.difficulty || '').toLowerCase())
             ? String(config.difficulty).toLowerCase()
             : 'medium';
         const markFilter = normalizeMarkFilter(config.markFilter);
         const markFilterInstruction = buildMarkFilterInstruction(markFilter);
+        const isBilingualScan = Boolean(config.bilingual);
+        const bilingualScanInstruction = isBilingualScan
+            ? `\n🌐 STRICT BILINGUAL MODE (ENGLISH + HINDI TOGETHER): For EVERY question, write the English question FIRST, followed by <br> and its exact Hindi (Devanagari) translation inside the SAME "question" string (e.g. "The S.I. unit of magnetic flux is:<br>चुम्बकीय फ्लक्स का S.I. मात्रक होता है:"). For EVERY option (A, B, C, D): if the option is purely numeric, a unit, or a math/chemistry formula (like "$\\text{Am}^{-1}$", "2:1", "90°"), write it ONCE cleanly; if the option contains text words, write "English / हिंदी" (e.g. "Weber / वेबर").`
+            : '';
         let qCount = Number(config.questionCount);
         if (!Number.isFinite(qCount) || qCount < 1) qCount = 10;
         qCount = Math.max(1, Math.min(150, Math.floor(qCount)));
@@ -1651,7 +1786,7 @@ app.post('/api/v1/generate-quiz', upload.array('files', 5), async (req, res) => 
 
                 const prompt = `You are a skilled and practical Indian teacher. Analyze the attached image/file carefully.
                 YOUR TASK: Extract/generate ${qtyPhrase}.
-                ${markFilterInstruction}
+                ${markFilterInstruction}${bilingualScanInstruction}
                 ${scanToneRule}
                 Subject context: "${finalSubject}"
                 ${focusDirective}
@@ -1763,7 +1898,11 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
     let creditsDeducted = false;
 
     try {
-        let { targetExam, subject, chapter, difficulty, questionCount, board, stream, medium, excludeQuestions, isTopUp, skipExplanations } = req.body;         const shouldSkipExplanations = Boolean(skipExplanations);
+        let { targetExam, subject, chapter, difficulty, questionCount, board, stream, medium, excludeQuestions, isTopUp, skipExplanations, bilingual } = req.body;
+        const shouldSkipExplanations = Boolean(skipExplanations);
+        const isPureLangSubject = /\b(hindi|sanskrit|english)\b|हिंदी|संस्कृत/i.test(String(subject || ''));
+        const isBilingual = !isPureLangSubject && Boolean(bilingual || String(medium || '').trim().toLowerCase() === 'bilingual');
+        const creditPerQ = isBilingual ? 2 : 1;
         let qCount = Number(questionCount);
         if (!Number.isFinite(qCount) || qCount < 1) qCount = 10;
         qCount = Math.max(1, Math.min(150, Math.floor(qCount)));
@@ -1775,11 +1914,11 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
             : [];
         const allowTopUpMin = Boolean(isTopUp) && userId !== 'guest_user' && qCount <= 25;
 
-        if (!medium && (board === 'Bihar Board' || board === 'BSEB (Bihar Board)' || targetExam === 'Bihar Board')) {
+        if (!isBilingual && !medium && (board === 'Bihar Board' || board === 'BSEB (Bihar Board)' || targetExam === 'Bihar Board')) {
             medium = 'Hindi';
         }
 
-        requiredCredits = allowTopUpMin ? Math.max(1, Math.ceil(qCount * 1)) : Math.max(5, Math.ceil(qCount * 1));
+        requiredCredits = allowTopUpMin ? Math.max(creditPerQ, Math.ceil(qCount * creditPerQ)) : Math.max(5, Math.ceil(qCount * creditPerQ));;
         let finalRemainingCredits = "Skipped (Guest)";
 
         if (userId === 'guest_user') {
@@ -1861,8 +2000,12 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
             languageInstruction = `CRITICAL LANGUAGE RULE: Since the subject is "${safeSubject}", EVERY single word of the questions, options, and explanations MUST be written STRICTLY in pure Devanagari script (Hindi/Sanskrit). ABSOLUTELY NO Roman English or Hinglish.`;
         } else if (safeSubject.toLowerCase().includes('english')) {
             languageInstruction = `CRITICAL LANGUAGE RULE: Since the subject is "${safeSubject}", EVERY single word MUST be in clean, professional English.`;
+        } else if (isBilingual) {
+            languageInstruction = `CRITICAL BILINGUAL RULE (ENGLISH + HINDI TOGETHER):
+- For EVERY question, write the English question FIRST, followed by <br> and its exact Hindi (Devanagari) translation inside the SAME "question" string. Example: "The unit of rate constant of first order reaction is:<br>प्रथम कोटि की अभिक्रिया के लिए वेग स्थिरांक की इकाई होती है:"
+- For EVERY option (A, B, C, D): if the option is purely numeric, a unit, or a math/chemistry formula (like "$\\text{time}^{-1}$", "2:1", "90°"), write it ONCE cleanly without duplicating; if the option contains text words, write "English / हिंदी" (e.g. "Diamagnetic / प्रतिचुम्बकीय").
+- Retain all Math/Chemistry formulas in English LaTeX enclosed in single '$' signs.`;
         }
-
         // Split multi-chapter lists cleanly across batches when qCount > 50 to maximize coverage & prevent duplicates
         const rawChapterClean = safeChapter.replace(/\(Distribute questions evenly.*?\)/i, '').trim();
         const chapterList = (!isMiscSubject && !isMiscChapter && rawChapterClean.includes(','))
@@ -2059,7 +2202,7 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
 
         let refundedCredits = 0;
         if (missingCount > 0 && userId !== 'guest_user' && creditsDeducted) {
-            const refundDiff = Math.min(requiredCredits, Math.ceil(missingCount * 1));
+            const refundDiff = Math.min(requiredCredits, Math.ceil(missingCount * creditPerQ));
             if (refundDiff > 0) {
                 await db.collection('users').doc(userId).set({
                     credits: admin.firestore.FieldValue.increment(refundDiff)
@@ -2528,7 +2671,7 @@ app.get('/api/v1/pdf-papers', async (req, res) => {
         const access = await assertPdfStudioAccess(req);
         if (!access.ok) return res.status(access.status).json({ success: false, error: access.error });
 
-        const snap = await db.collection('users').doc(req.user.uid).collection('pdf_papers').limit(50).get();
+        const snap = await db.collection('users').doc(req.user.uid).collection('pdf_papers').limit(200).get();
         const papers = [];
         snap.forEach((doc) => {
             const d = doc.data() || {};
@@ -2548,7 +2691,7 @@ app.get('/api/v1/pdf-papers', async (req, res) => {
         });
 
         papers.sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
-        res.status(200).json({ success: true, papers: papers.slice(0, 40) });
+        res.status(200).json({ success: true, papers: papers.slice(0, 200) });
     } catch (error) {
         console.error("🚨 Fetch PDF Papers Error:", error);
         res.status(500).json({ success: false, error: "Failed to load saved papers." });
@@ -2569,8 +2712,8 @@ app.post('/api/v1/pdf-papers', async (req, res) => {
             papersCol.doc(paperId).get(),
             papersCol.count().get()
         ]);
-        if (!existingPaperDoc.exists && countSnap.data().count >= 40) {
-            return res.status(403).json({ success: false, error: "Storage limit reached (Max 40 saved papers). Please delete an old paper first." });
+        if (!existingPaperDoc.exists && countSnap.data().count >= 200) {
+            return res.status(403).json({ success: false, error: "Storage limit reached (Max 200 saved papers). Please delete an old paper first." });
         }
         const cleanQuestions = sanitizeQuestionsPayload(req.body.questions, 150);
         if (cleanQuestions.length === 0) {
@@ -2703,7 +2846,20 @@ app.post('/api/v1/generate-explanations', async (req, res) => {
             return res.status(400).json({ success: false, error: "No valid questions in batch." });
         }
 
-        const prompt = `You are a friendly Indian coaching teacher writing clear, student-friendly solutions for an online mock test (Subject: "${safeSubject}").
+        const isSuperExp = (req.user.uid === 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2' && req.user.email === 'shishirk0401@gmail.com');
+        if (!isSuperExp) {
+            const todayIST = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+            const uRef = db.collection('users').doc(req.user.uid);
+            await db.runTransaction(async (transaction) => {
+                const uDoc = await transaction.get(uRef);
+                const uData = uDoc.exists ? (uDoc.data() || {}) : {};
+                const usedToday = (uData.expBatchDate === todayIST) ? (Number(uData.expBatchCount) || 0) : 0;
+                if (usedToday >= 25) throw new Error("EXP_DAILY_LIMIT");
+                transaction.set(uRef, { expBatchDate: todayIST, expBatchCount: usedToday + 1 }, { merge: true });
+            });
+        }
+
+        const prompt = `You are a friendly Indian coaching teacher
         Below is a JSON list of MCQs with their FINAL teacher-approved correct answers.
 
         QUESTIONS JSON:
@@ -2734,6 +2890,7 @@ app.post('/api/v1/generate-explanations', async (req, res) => {
 
         res.status(200).json({ success: true, explanations });
     } catch (error) {
+        if (error.message === "EXP_DAILY_LIMIT") return res.status(429).json({ success: false, error: "Daily explanation limit (25 batches/day) reached. Try again tomorrow." });
         console.error("🚨 Generate Explanations Error:", error.message || error);
         res.status(500).json({ success: false, error: error.message || "Failed to generate explanations. Please retry." });
     }
@@ -3535,8 +3692,13 @@ app.post('/api/v1/save-history', async (req, res) => {
 
             const startedAtMs = Number(startDoc.data().startedAt);
             const maxAllowedWindowMs = ((Number(gData.duration) || 30) + 5) * 60 * 1000; // 5-min network grace
-            if (gStatus !== 'active' && (Date.now() - startedAtMs) > maxAllowedWindowMs) {
-                return res.status(403).json({ success: false, error: "🔒 This test has been locked by your teacher." });
+            if ((Date.now() - startedAtMs) > maxAllowedWindowMs) {
+                return res.status(403).json({
+                    success: false,
+                    error: gStatus !== 'active'
+                        ? "🔒 This test has been locked by your teacher."
+                        : "⏱️ Exam time limit exceeded. Late submissions are not accepted."
+                });
             }
 
             const isPaidTest = Boolean(gData.requiresPayment || (Number(gData.fee) > 0));
@@ -4147,19 +4309,25 @@ app.post('/api/v1/kick-student', async (req, res) => {
             return res.status(403).json({ success: false, error: "Access Denied. You do not own this class." });
         }
 
-        // 3. Find the student's result in the 'history' collection
+        // 3. Find the student's result in the 'history' collection (lightweight select + exact ID priority)
         const historySnapshot = await db.collection('history')
             .where('groupCode', '==', safeCode)
+            .select('userId', 'candidateDetails')
             .get();
 
         let docToDelete = null;
+        let nameFallbackId = null;
 
         historySnapshot.forEach(doc => {
             const data = doc.data();
-            if (doc.id === safeStudentId || data.userId === safeStudentId || (data.candidateDetails && data.candidateDetails.name === safeStudentId)) {
+            if (doc.id === safeStudentId || data.userId === safeStudentId) {
                 docToDelete = doc.id;
+            } else if (!nameFallbackId && data.candidateDetails && data.candidateDetails.name === safeStudentId) {
+                nameFallbackId = doc.id;
             }
         });
+        if (!docToDelete) docToDelete = nameFallbackId;
+        
 
         if (!docToDelete) {
             return res.status(404).json({ success: false, error: "Student result not found in database." });
@@ -4477,7 +4645,7 @@ app.post('/api/v1/notifications/mark-read', async (req, res) => {
         if (!req.user || req.user.uid === 'guest_user') return res.status(200).json({ success: true });
         
         const snapshot = await db.collection('users').doc(req.user.uid).collection('notifications')
-            .where('read', '==', false).get();
+            .where('read', '==', false).limit(450).get();
             
         const batch = db.batch();
         snapshot.forEach(doc => batch.update(doc.ref, { read: true }));
@@ -4661,6 +4829,36 @@ app.post('/api/razorpay-webhook', async (req, res) => {
                 }, { merge: true });
             });
             console.log(`✅ [WEBHOOK] Unlocked ₹50 Branding Add-On for user ${uid} (${paymentId})`);
+        }
+        // CASE D: One-Time ₹100 Lifetime Smartboard PPT Export Add-On
+        else if (notes.addonType === 'ppt_export_100') {
+            const userRef = db.collection('users').doc(uid);
+            await db.runTransaction(async (transaction) => {
+                const existing = await transaction.get(payDocRef);
+                if (existing.exists) {
+                    transaction.set(userRef, { pptAddonUnlocked: true }, { merge: true });
+                    return;
+                }
+                transaction.set(payDocRef, {
+                    uid,
+                    email: notes.userEmail || '',
+                    originalPlan: 100,
+                    planName: 'Smartboard PPT Export Add-On',
+                    addonType: 'ppt_export_100',
+                    amountPaid: actualPaidRupees || 100,
+                    couponUsed: 'ADDON_PPT_100',
+                    razorpay_order_id: orderId,
+                    razorpay_payment_id: paymentId,
+                    source: 'webhook',
+                    timestamp: admin.firestore.FieldValue.serverTimestamp()
+                });
+                transaction.set(userRef, {
+                    pptAddonUnlocked: true,
+                    pptAddonPaymentId: paymentId,
+                    lastUpdated: admin.firestore.FieldValue.serverTimestamp()
+                }, { merge: true });
+            });
+            console.log(`✅ [WEBHOOK] Unlocked ₹100 PPT Export Add-On for user ${uid} (${paymentId})`);
         }
 
         return res.status(200).json({ success: true });
