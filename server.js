@@ -151,7 +151,7 @@ app.use('/api/', apiLimiter);
 // 🛡️ STRICT AI ROUTE LIMITER (Stops automated Gemini API burn)
 const aiLimiter = rateLimit({
     windowMs: 15 * 60 * 1000, // 15 minutes
-    max: 18,                  // Max 18 AI calls per IP per 15 mins
+    max: 45,                  // Max 45 AI calls per IP per 15 mins (supports multi-chunk 100-Q PDFs)
     message: {
         success: false,
         error: "⏳ Too many AI requests. Please wait a few minutes before generating again."
@@ -404,8 +404,8 @@ function buildExamPersona(academicLevel, board = null, stream = null, medium = n
 
 const strictNegativeRules = `
 ⚠️ STRICT NEGATIVE RULES & QUALITY ASSURANCE:
-1. 🎯 100% FACTUAL ACCURACY & UNIQUE OPTIONS: The 'correctAnswer' MUST be indisputably correct. Strictly verify historical years, decades (early vs late), and standard NCERT/SCERT spellings of proper nouns (e.g., ब्रेटन वुड्स, NOT ब्रिटेन वुड्स). All 4 options (A, B, C, D) MUST be strictly unique — NEVER repeat the same value in two options.
-2. 🧮 SMART FORMATTING: Use SINGLE '$' LaTeX ONLY for real math/chemistry formulas with fractions, powers, subscripts, roots, or symbols (in JSON always double-escape backslashes: $\\\\frac{I}{R}$, $\\\\text{Fe}_2\\\\text{O}_3$, $10^{-12}$). NEVER wrap plain numbers (7, 18, 20), simple units (5 cm, +5 D, J, W, V, A), or plain symbols without subscripts (HCl, NaOH, pH, Na, Hg) in '$' signs — write those as clean plain text.
+1. 🎯 100% FACTUAL ACCURACY & LETTER VERIFICATION: Before outputting each object, strictly verify that options[correctAnswer] literally contains the exact indisputably correct answer (NEVER mis-match option letters like putting B when the right text is in D). Verify NCERT/SCERT facts, years, and spellings (e.g., ब्रेटन वुड्स, NOT ब्रिटेन वुड्स; स्पोरोज़ोइट, NOT स्पोरोजोलाइट). All 4 options (A, B, C, D) MUST be strictly unique.
+2. 🧮 SMART FORMATTING: Use SINGLE '$' LaTeX ONLY for real math/chemistry formulas with fractions, powers, subscripts, roots, or equations (in JSON always double-escape backslashes: $\\\\frac{I}{R}$, $\\\\text{Fe}_2\\\\text{O}_3$, $10^{-12}$). NEVER wrap plain numbers (7, 18, 20), simple units (5 cm, 800°C, -196°C, +5 D, J, W, V, A), plain Greek letters in prose (write Unicode α, β, γ, σ, ρ, ω directly), or plain symbols without subscripts (HCl, NaOH, pH, Na, Hg) in '$' signs — write those as clean plain text.
 3. 🚨 CRITICAL FOR OPTIONS: Wrap fractions, equations, powers, or chemical subscripts inside options (A, B, C, D) in '$' signs, while keeping simple numbers and units as plain text.
 4. ⚡ EXPLANATION RULES (COACHING STYLE): You are a friendly Indian coaching teacher, NOT a textbook. STRICT LANGUAGE MATCHING: The explanation MUST strictly be in the SAME language as the generated question (e.g., if the question is in Hindi, explain in simple Hindi. If English, explain in simple English). Keep it extremely simple, use maximum 2 to 3 very short bullet points. Do NOT use complex vocabulary. If there is a 'Short-Trick' or 'Logic', explain that directly. Make it so easy that a 10th-grade average student can understand it in 5 seconds. Use the exact HTML tag <br><br> for line breaks.
 5. ❌ NO MARKDOWN IN TEXT: NEVER use asterisks (**) or underscores (__) for bolding.
@@ -467,35 +467,51 @@ function safeJSONParse(str) {
 // ⚡ ZERO-DUPLICATE SEQUENTIAL BATCH ENGINE + SMART FUZZY DEDUP + EXACT REFILL
 // =======================================================================
 const BATCH_FOCUS_DIRECTIVES = [
-    "BATCH 1 FOCUS: Cover core definitions, S.I. units, basic laws, and foundational NCERT facts from the beginning of the syllabus.",
-    "BATCH 2 FOCUS: Cover formulas, direct numerical problems, device principles, and core applications.",
-    "BATCH 3 FOCUS: Cover conceptual traps, cause-and-effect reasoning, comparisons, and properties.",
-    "BATCH 4 FOCUS: Cover experimental observations, daily-life examples, diagrams/rules, and middle-to-later subtopics.",
-    "BATCH 5 FOCUS: Cover higher-order board MCQs, tricky distractors, exceptions, and statement-based questions.",
-    "BATCH 6 FOCUS: Cover remaining untouched minor topics, constants, equations, and synthesis questions."
+    "SECTION 1 OF CHAPTER (0%–25%): Cover ONLY opening concepts, foundational NCERT definitions, discoveries, and initial subtopics of the chapter.",
+    "SECTION 2 OF CHAPTER (25%–50%): Cover ONLY early-middle mechanisms, formulas/numericals, structures, stages, and core processes. Do NOT repeat Section 1 facts.",
+    "SECTION 3 OF CHAPTER (50%–75%): Cover ONLY late-middle subtopics, NCERT tables/data/examples, comparisons, properties, and real-world applications.",
+    "SECTION 4 OF CHAPTER (75%–100%): Cover ONLY concluding subtopics, disorders/exceptions, experimental observations, and untouched NCERT lines.",
+    "SECTION 5 (DEEP SYNTHESIS): Cover higher-order board MCQs, tricky distractors, cause-effect reasoning, and untouched subtle exceptions.",
+    "SECTION 6 (FINAL SWEEP): Cover remaining untouched minor facts, constants, examples, and statement-based MCQs."
 ];
 
 const DEDUP_STOPWORDS = new Set([
     'the', 'is', 'are', 'was', 'were', 'of', 'in', 'to', 'for', 'on', 'at', 'by', 'with', 'from', 'as', 'an', 'a',
     'what', 'which', 'who', 'where', 'when', 'why', 'how', 'following', 'correct', 'statement', 'used', 'called',
     'known', 'between', 'value', 'unit', 'formula', 'relation', 'equal', 'does', 'not', 'can', 'be', 'its', 'their',
+    'मुख्य', 'प्रमुख', 'सामान्यतः', 'अधिकांश', 'प्रक्रिया', 'संरचना', 'उदाहरण', 'कारण', 'द्वारा', 'निम्नलिखित', 'निम्न',
     'क्या', 'है', 'हैं', 'था', 'थे', 'का', 'के', 'की', 'को', 'में', 'से', 'पर', 'और', 'या', 'तथा', 'एवं',
-    'एक', 'किसी', 'किस', 'कौन', 'सा', 'सी', 'किसे', 'कहते', 'होता', 'होती', 'होते', 'करता', 'करती', 'करते',
-    'करने', 'वाला', 'वाली', 'वाले', 'लिए', 'द्वारा', 'अनुसार', 'निम्नलिखित', 'निम्न', 'इनमें', 'सही', 'गलत',
+    'एक', 'किसी', 'किस', 'कौन', 'सा', 'सी', 'किसे', 'कहते', 'कहा', 'होता', 'होती', 'होते', 'करता', 'करती', 'करते',
+    'करने', 'वाला', 'वाली', 'वाले', 'लिए', 'हेतु', 'अनुसार', 'इनमें', 'सही', 'गलत', 'कहलाता', 'कहलाती',
     'मान', 'सूत्र', 'मात्रक', 'इकाई', 'संबंध', 'बराबर', 'उपयोग', 'प्रयोग', 'निवारण', 'किया', 'जाता', 'जाती',
-    'दिया', 'सकता', 'सकती', 'क्यों', 'कहाँ', 'कब', 'कितना', 'कितने', 'कितनी', 'रूप', 'प्रकार', 'बीच', 'तब', 'तो', 'यदि'
+    'दिया', 'सकता', 'सकती', 'क्यों', 'कहाँ', 'कब', 'कितना', 'कितने', 'कितनी', 'रूप', 'प्रकार', 'बीच', 'तब', 'तो', 'यदि', 'पाया', 'पायी', 'बनाने', 'निर्माण'
 ]);
+
+function normalizePhoneticText(str) {
+    return String(str || '')
+        .toLowerCase()
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\\[a-z]+/g, ' ')
+        .replace(/\u093C/g, '')          // Remove nukta (ज़->ज, फ़->फ)
+        .replace(/ी/g, 'ि')              // Collapse i/ee (पेनिसीलिन == पेनिसिलिन)
+        .replace(/ई/g, 'इ')
+        .replace(/ू/g, 'ु')              // Collapse u/oo
+        .replace(/ऊ/g, 'उ')
+        .replace(/ै/g, 'े')              // सैकेरोमाइसेस == सेकेरोमाइसेस
+        .replace(/ौ/g, 'ो')
+        .replace(/ँ/g, 'ं')
+        .replace(/यि/g, 'इ')             // यीस्ट == ईस्ट
+        .replace(/द्ध/g, 'ध')            // अर्द्धसूत्री == अर्धसूत्री
+        .replace(/([a-z0-9])-([a-z0-9])/g, '$1$2'); // Cu-T == CuT
+}
 
 const GENERIC_ANSWERS = new Set([
     'alloftheabove', 'noneoftheabove', 'bothaandb', 'bothbandc', 'allofthese', 'noneofthese', 'all', 'none', 'both',
-    'उपर्युक्तसभी', 'उपरोक्तसभी', 'इनमेंसेसभी', 'इनमेंसेकोईनहीं', 'इनमेंसेसभी', 'येसभी', 'दोनों', 'aऔरbदोनों', 'सभी', 'कोईनहीं'
+    'उपर्युक्तसभि', 'उपरोक्तसभि', 'इनमेंसेसभि', 'इनमेंसेकोइनहिं', 'येसभि', 'दोनों', 'aऔरbदोनों', 'सभि', 'कोइनहिं'
 ]);
 
 function extractMeaningfulTokens(text) {
-    const clean = String(text || '')
-        .toLowerCase()
-        .replace(/<[^>]+>/g, ' ')
-        .replace(/\\[a-z]+/g, ' ');
+    const clean = normalizePhoneticText(text);
     const words = clean.split(/[^\p{L}\p{N}\p{M}]+/u).filter(Boolean);
     const out = new Set();
     for (const w of words) {
@@ -506,26 +522,37 @@ function extractMeaningfulTokens(text) {
     return out;
 }
 
+function normalizeAnswerString(raw) {
+    return normalizePhoneticText(raw)
+        .replace(/\([^)]*\)/g, '')       // Ignore parenthetical English/Hindi translation when comparing core answer
+        .replace(/[\s$.,;:()'"`~-]+/g, '');
+}
+
 function getNormalizedAnswerValue(q) {
     const key = String((q && q.correctAnswer) || '').trim().toUpperCase();
     const raw = (q && q.options && q.options[key] !== undefined) ? q.options[key] : key;
-    return String(raw || '')
-        .toLowerCase()
-        .replace(/<[^>]+>/g, '')
-        .replace(/[\s$.,;:()'"`~-]+/g, '');
+    return normalizeAnswerString(raw);
 }
 
 function hasDuplicateOptions(q) {
     if (!q || (q.type || 'single') === 'integer' || !q.options || typeof q.options !== 'object') return false;
     const vals = ['A', 'B', 'C', 'D']
-        .map((k) => String(q.options[k] || '').toLowerCase().replace(/<[^>]+>/g, '').replace(/\s+/g, '').trim())
+        .map((k) => normalizePhoneticText(q.options[k] || '').replace(/\s+/g, '').trim())
         .filter(Boolean);
     return vals.length >= 2 && new Set(vals).size < vals.length;
 }
 
+function areSameSpecificAnswers(ansA, ansB) {
+    if (!ansA || !ansB || ansA.length < 2 || ansB.length < 2) return false;
+    if (GENERIC_ANSWERS.has(ansA) || GENERIC_ANSWERS.has(ansB)) return false;
+    if (ansA === ansB) return true;
+    // Catch prefix/substring variants like "एलेक्जेंडरफ्लेमिंग" vs "फ्लेमिंग" or "कॉपरटि" vs "कॉपरटिcut"
+    if (Math.min(ansA.length, ansB.length) >= 5 && (ansA.includes(ansB) || ansB.includes(ansA))) return true;
+    return false;
+}
+
 function isFuzzyDuplicateQuestion(candidateTokens, candidateAns, existingMetaList) {
     if (candidateTokens.size < 2) return false;
-    const isSpecificAns = Boolean(candidateAns && candidateAns.length >= 2 && !GENERIC_ANSWERS.has(candidateAns));
 
     for (const ex of existingMetaList) {
         if (ex.tokens.size < 2) continue;
@@ -540,15 +567,16 @@ function isFuzzyDuplicateQuestion(candidateTokens, candidateAns, existingMetaLis
         const jaccard = inter / unionSize;
         const containment = inter / minSize;
 
-        // 1. High overall wording overlap (rephrased duplicate)
-        if (jaccard >= 0.72 || (minSize >= 4 && containment >= 0.84)) return true;
+        // 1. High wording overlap (rephrased duplicate)
+        if (jaccard >= 0.62 || (minSize >= 3 && containment >= 0.78)) return true;
 
-        // 2. Moderate topic overlap + identical SPECIFIC answer (never fires on "All of the above")
-        if (isSpecificAns && candidateAns === ex.ans && (containment >= 0.52 || jaccard >= 0.44)) return true;
+        // 2. Same specific answer + shared topic keywords (kills "same fact asked 4 ways")
+        if (areSameSpecificAnswers(candidateAns, ex.ans) && (containment >= 0.40 || jaccard >= 0.30 || inter >= 2)) {
+            return true;
+        }
     }
     return false;
 }
-
 function isUnshufflableMcq(q) {
     if (!q || (q.type && q.type !== 'single') || !q.options || typeof q.options !== 'object') return true;
     const keys = ['A', 'B', 'C', 'D'];
@@ -698,7 +726,7 @@ function shuffleQuizQuestions(quizArray) {
     return arr;
 }
 
-async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, skipDedup = false, allowPartial = false, forceSequential = false, shuffleQuestions = false, excludeQuestions = [], aiMeta = {}, buildBatchParts }) {
+async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, batchOffset = 0, totalGlobalBatches = null, skipDedup = false, allowPartial = false, forceSequential = false, shuffleQuestions = false, excludeQuestions = [], aiMeta = {}, buildBatchParts }) {
     const startedAt = Date.now();
     const effectiveBatchSize = totalCount > 100 ? Math.max(maxPerBatch, 30) : maxPerBatch;
     const batchSizes = splitIntoBatches(totalCount, effectiveBatchSize);
@@ -708,15 +736,22 @@ async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, skipDedup = f
     const merged = [];
     let firstError = null;
 
-    // Pre-seed dedup + avoid list with existing paper questions (for 1-click AI Top-Up)
+    // Pre-seed dedup + avoid list with existing paper questions ("Stem [Answer]" supported!)
     if (!skipDedup && Array.isArray(excludeQuestions) && excludeQuestions.length > 0) {
-        excludeQuestions.slice(0, 150).forEach((rawStem) => {
-            const cleanStem = String(rawStem || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+        excludeQuestions.slice(0, 150).forEach((rawEntry) => {
+            const cleaned = String(rawEntry || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+            if (!cleaned) return;
+            const m = cleaned.match(/^(.*?)\s*\[([^\]]+)\]\s*$/);
+            const cleanStem = m ? m[1].trim() : cleaned;
+            const rawAns = m ? m[2].trim() : '';
             if (!cleanStem) return;
-            const normKey = cleanStem.toLowerCase().replace(/\s+/g, '').replace(/[.,?!:;'"`~()]/g, '').slice(0, 140);
+            const normKey = normalizePhoneticText(cleanStem).replace(/\s+/g, '').replace(/[.,?!:;'"`~()]/g, '').slice(0, 140);
             seenKeys.add(normKey);
-            existingMetaList.push({ tokens: extractMeaningfulTokens(cleanStem), ans: '' });
-            preExcludedStems.push(cleanStem.slice(0, 52));
+            existingMetaList.push({
+                tokens: extractMeaningfulTokens(cleanStem),
+                ans: rawAns ? normalizeAnswerString(rawAns) : ''
+            });
+            preExcludedStems.push(`${cleanStem.slice(0, 68)}${rawAns ? ` [${rawAns.slice(0, 28)}]` : ''}`);
         });
     }
 
@@ -730,9 +765,7 @@ async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, skipDedup = f
             }
             if (hasDuplicateOptions(q)) return;
 
-            const normKey = String(q.question)
-                .toLowerCase()
-                .replace(/<[^>]+>/g, '')
+            const normKey = normalizePhoneticText(q.question)
                 .replace(/\s+/g, '')
                 .replace(/[.,?!:;'"`~()]/g, '')
                 .slice(0, 140);
@@ -752,36 +785,38 @@ async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, skipDedup = f
         if (skipDedup) return '';
         const items = preExcludedStems.map((s, idx) => `${idx + 1}) ${s}`);
         merged.forEach((q, idx) => {
-            const stem = String(q.question || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().slice(0, 52);
+            const stem = String(q.question || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().slice(0, 68);
             const ansKey = String(q.correctAnswer || '').trim().toUpperCase();
             const ansTxt = (q.options && q.options[ansKey] !== undefined)
-                ? String(q.options[ansKey]).replace(/<[^>]+>/g, '').trim().slice(0, 22)
+                ? String(q.options[ansKey]).replace(/<[^>]+>/g, '').trim().slice(0, 28)
                 : '';
             items.push(`${preExcludedStems.length + idx + 1}) ${stem}${ansTxt ? ` [${ansTxt}]` : ''}`);
         });
         if (items.length === 0) return '';
-        return `\n🚫 STRICT ANTI-DUPLICATE LIST (Already exists — DO NOT repeat, rephrase, or test the same fact/formula again): ${items.join(' | ')}`;
+        return `\n🚫 STRICT ANTI-DUPLICATE BAN LIST (${items.length} concepts ALREADY USED — STRICTLY FORBIDDEN to repeat, rephrase, swap question/answer, or test ANY of these facts again): ${items.join(' | ')}`;
     };
 
-    // Add +3 buffer per batch (when !skipDedup && !allowPartial) so dedup drops never cause 98/100 shortfalls
+    // Add +4 buffer per batch so dedup drops never leave shortfalls
     let runningStart = 1;
+    const globalBatchTotal = Math.max(batchSizes.length, Number(totalGlobalBatches) || batchSizes.length);
     const specs = batchSizes.map((targetBatchCount, idx) => {
-        const buffer = (skipDedup || allowPartial) ? 0 : (targetBatchCount >= 10 ? 3 : 2);
-        const askCount = Math.min(32, targetBatchCount + buffer);
+        const buffer = (skipDedup || allowPartial) ? 0 : (targetBatchCount >= 10 ? 4 : 2);
+        const askCount = Math.min(34, targetBatchCount + buffer);
+        const globalIdx = batchOffset + idx;
         const spec = {
-            batchIndex: idx,
-            totalBatches: batchSizes.length,
+            batchIndex: globalIdx,
+            totalBatches: globalBatchTotal,
             batchCount: askCount,
             startQ: runningStart,
             endQ: runningStart + targetBatchCount - 1,
-            focusDirective: (batchSizes.length > 1 && !allowPartial) ? BATCH_FOCUS_DIRECTIVES[idx % BATCH_FOCUS_DIRECTIVES.length] : ''
+            focusDirective: (globalBatchTotal > 1 && !allowPartial) ? BATCH_FOCUS_DIRECTIVES[globalIdx % BATCH_FOCUS_DIRECTIVES.length] : ''
         };
         runningStart = spec.endQ + 1;
         return spec;
     });
 
-    // Hybrid execution: <= 2 batches (or mark-filtered scans) run sequential; 3+ batches run in waves of 2
-    const waveSize = (forceSequential || specs.length <= 2) ? 1 : 2;
+    // 🔥 STRICTLY SEQUENTIAL EXECUTION (waveSize = 1): Every batch sees ALL previous batches — kills blind parallel duplicates forever!
+    const waveSize = 1;
     for (let w = 0; w < specs.length; w += waveSize) {
         if (merged.length >= totalCount) break;
         const wave = specs.slice(w, w + waveSize);
@@ -1898,8 +1933,10 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
     let creditsDeducted = false;
 
     try {
-        let { targetExam, subject, chapter, difficulty, questionCount, board, stream, medium, excludeQuestions, isTopUp, skipExplanations, bilingual } = req.body;
+        let { targetExam, subject, chapter, difficulty, questionCount, board, stream, medium, excludeQuestions, isTopUp, skipExplanations, bilingual, chunkIndex, totalChunks } = req.body;
         const shouldSkipExplanations = Boolean(skipExplanations);
+        const safeChunkIdx = Math.max(0, Math.floor(Number(chunkIndex) || 0));
+        const safeTotalChunks = Math.max(1, Math.min(6, Math.floor(Number(totalChunks) || 1)));
         const isPureLangSubject = /\b(hindi|sanskrit|english)\b|हिंदी|संस्कृत/i.test(String(subject || ''));
         const isBilingual = !isPureLangSubject && Boolean(bilingual || String(medium || '').trim().toLowerCase() === 'bilingual');
         const creditPerQ = isBilingual ? 2 : 1;
@@ -1910,7 +1947,7 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
         if (userId === 'guest_user') qCount = Math.min(qCount, 10);
 
         const safeExcludeList = Array.isArray(excludeQuestions)
-            ? excludeQuestions.map((s) => String(s || '').replace(/[\r\n`{}[\]]+/g, ' ').trim().slice(0, 120)).filter(Boolean).slice(0, 150)
+            ? excludeQuestions.map((s) => String(s || '').replace(/[\r\n`{}]+/g, ' ').trim().slice(0, 180)).filter(Boolean).slice(0, 150)
             : [];
         const allowTopUpMin = Boolean(isTopUp) && userId !== 'guest_user' && qCount <= 25;
 
