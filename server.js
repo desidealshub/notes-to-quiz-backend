@@ -2017,9 +2017,9 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
         const boardContext = safeBoard ? `for ${safeBoard} Board` : "";
         const streamContext = safeStream ? `(${safeStream} stream)` : "";
 
-        // Detect Miscellaneous / Full Syllabus cleanly
+        // Detect Miscellaneous / Full Syllabus cleanly (NEVER match 'विविधता' in Ch 5 / Ch 15 / Sociology!)
         const isMiscSubject = /miscellaneous|full mock/i.test(safeSubject);
-        const isMiscChapter = /miscellaneous|full syllabus|विविध/i.test(safeChapter);
+        const isMiscChapter = /miscellaneous|full syllabus|\/\s*विविध(?![\p{L}\p{M}])|(^|\s)विविध(?![\p{L}\p{M}])/iu.test(safeChapter);
 
         let topicInstruction = `for the subject "${safeSubject}" ${streamContext}, focusing strictly on: "${safeChapter}". If multiple chapters are listed, distribute the ${qCount} questions EVENLY across ALL listed chapters so no chapter is skipped.`;
         if (isMiscSubject) {
@@ -2119,6 +2119,8 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
         const { quizArray, missingCount } = await generateBatchedQuiz({
          totalCount: qCount,
          maxPerBatch: 25,
+         batchOffset: safeChunkIdx * 2,
+         totalGlobalBatches: safeTotalChunks > 1 ? (safeTotalChunks * 2) : null,
          excludeQuestions: safeExcludeList,
          aiMeta: { route: 'custom_pdf', uid: userId },
          buildBatchParts: ({ batchIndex, totalBatches, batchCount, startQ, endQ, focusDirective }) => {
