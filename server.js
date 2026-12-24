@@ -2863,7 +2863,7 @@ app.post('/api/v1/pdf-papers', async (req, res) => {
             includeExplanations: Boolean(rawMeta.includeExplanations),
             bannerCleanBg: Boolean(rawMeta.bannerCleanBg !== false),
             perPageOmr: Boolean(rawMeta.perPageOmr),
-            omrCols: Number(rawMeta.omrCols) === 4 ? 4 : 5,
+            omrCols: [3, 4, 5].includes(Number(rawMeta.omrCols)) ? Number(rawMeta.omrCols) : 5,
             lastPageOmr: Boolean(rawMeta.lastPageOmr),
             omrPerPage: Math.min(4, Math.max(1, Number(rawMeta.omrPerPage) || 2)),
             omrInstitute: xss(String(rawMeta.omrInstitute ?? '').slice(0, 120)),
@@ -3669,11 +3669,67 @@ app.get('/api/v1/student-workspace/:teacherUid', async (req, res) => {
         res.status(200).json({
             success: true,
             teacherName: tData.coachingName || tData.name || "Premium Class",
+            teacherByLine: tData.workspaceByLine || "",
+            teacherContact: tData.workspaceContact || "",
+            teacherLogo: tData.workspaceLogo || "",
             tests
         });
     } catch (error) {
         console.error("🚨 Student Workspace Load Error:", error);
         res.status(500).json({ success: false, error: "Failed to load class tests." });
+    }
+});
+
+// 🏫 TEACHER WORKSPACE BRANDING (LOGO + BY LINE + CONTACT — ZERO BLOAT <= 50KB)
+app.post('/api/v1/teacher/workspace-branding', async (req, res) => {
+    try {
+        if (!req.user || req.user.uid === 'guest_user') {
+            return res.status(401).json({ success: false, error: "Please log in first." });
+        }
+        const uid = req.user.uid;
+        const isSuper = (uid === 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2' || req.user.email === 'shishirk0401@gmail.com');
+        const uDoc = await db.collection('users').doc(uid).get();
+        const uData = uDoc.exists ? (uDoc.data() || {}) : {};
+        const role = String(uData.role || 'student').trim().toLowerCase();
+        const plan = String(uData.plan || 'Free').trim();
+
+        if (!isSuper && role !== 'teacher' && role !== 'educator' && plan !== 'Institute') {
+            return res.status(403).json({ success: false, error: "Only verified teachers can update coaching branding." });
+        }
+
+        const updates = { lastUpdated: admin.firestore.FieldValue.serverTimestamp() };
+        if (req.body.coachingName !== undefined) {
+            const safeCoaching = xss(String(req.body.coachingName || '').trim().slice(0, 100));
+            if (safeCoaching) updates.coachingName = safeCoaching;
+        }
+        if (req.body.workspaceByLine !== undefined) {
+            updates.workspaceByLine = xss(String(req.body.workspaceByLine || '').trim().slice(0, 60));
+        }
+        if (req.body.workspaceContact !== undefined) {
+            updates.workspaceContact = xss(String(req.body.workspaceContact || '').trim().slice(0, 30));
+        }
+        if (req.body.workspaceLogo !== undefined) {
+            const rawLogo = String(req.body.workspaceLogo || '').trim();
+            if (rawLogo === '') {
+                updates.workspaceLogo = '';
+            } else if (/^data:image\/(png|jpeg|webp);base64,/.test(rawLogo) && rawLogo.length <= 55000) {
+                updates.workspaceLogo = rawLogo;
+            } else {
+                return res.status(400).json({ success: false, error: "Logo must be a valid compressed PNG/JPG/WEBP under 40KB." });
+            }
+        }
+
+        await db.collection('users').doc(uid).set(updates, { merge: true });
+        res.status(200).json({
+            success: true,
+            coachingName: updates.coachingName || uData.coachingName || uData.name || '',
+            workspaceByLine: updates.workspaceByLine !== undefined ? updates.workspaceByLine : (uData.workspaceByLine || ''),
+            workspaceContact: updates.workspaceContact !== undefined ? updates.workspaceContact : (uData.workspaceContact || ''),
+            workspaceLogo: updates.workspaceLogo !== undefined ? updates.workspaceLogo : (uData.workspaceLogo || '')
+        });
+    } catch (error) {
+        console.error("🚨 Teacher Branding Save Error:", error);
+        res.status(500).json({ success: false, error: "Failed to save coaching branding." });
     }
 });
 
