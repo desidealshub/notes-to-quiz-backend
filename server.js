@@ -1689,6 +1689,52 @@ app.post('/api/v1/chat-tutor', async (req, res) => {
         res.status(500).json({ success: false, error: "Tutor is currently busy. Please try again." });
     }
 });
+
+// ======================================================================= //
+// 🛡️ BACKGROUND-DISCONNECT RECOVERY VAULT (0 LOST CREDITS ON APP SWITCH)
+// =======================================================================
+async function saveGenJobState(uid, jobId, payload) {
+    if (!uid || uid === 'guest_user' || !jobId) return;
+    const safeJobId = String(jobId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+    if (!safeJobId) return;
+    try {
+        await db.collection('users').doc(uid).collection('gen_jobs').doc('latest').set({
+            jobId: safeJobId,
+            updatedAtMs: Date.now(),
+            ...payload
+        });
+    } catch (e) {
+        console.warn('⚠️ saveGenJobState warning:', e.message);
+    }
+}
+
+app.get('/api/v1/gen-job/:jobId', async (req, res) => {
+    try {
+        if (!req.user || req.user.uid === 'guest_user') {
+            return res.status(401).json({ success: false, status: 'unauthorized' });
+        }
+        const safeJobId = String(req.params.jobId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+        if (!safeJobId) return res.status(400).json({ success: false, status: 'invalid' });
+
+        const doc = await db.collection('users').doc(req.user.uid).collection('gen_jobs').doc('latest').get();
+        if (!doc.exists) return res.status(200).json({ success: true, status: 'not_found' });
+        const d = doc.data() || {};
+        if (d.jobId !== safeJobId) return res.status(200).json({ success: true, status: 'not_found' });
+
+        return res.status(200).json({
+            success: true,
+            status: d.status || 'processing',
+            quizArray: d.status === 'done' ? (d.quizArray || []) : undefined,
+            remainingCredits: d.remainingCredits,
+            refundedCredits: d.refundedCredits || 0,
+            error: d.error || null
+        });
+    } catch (error) {
+        console.error('🚨 Gen Job Poll Error:', error.message);
+        res.status(500).json({ success: false, status: 'error' });
+    }
+});
+
 // ======================================================================= //
 // 🔥 1. INDIVIDUAL STUDENT QUIZ GENERATION (UPLOAD NOTES) 🔥 //
 // =======================================================================
@@ -1931,9 +1977,11 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
     let userId = req.user ? req.user.uid : 'guest_user';
     let requiredCredits = 0;
     let creditsDeducted = false;
+    let safeJobId = '';
 
     try {
-        let { targetExam, subject, chapter, difficulty, questionCount, board, stream, medium, excludeQuestions, isTopUp, skipExplanations, bilingual, chunkIndex, totalChunks } = req.body;
+        let { targetExam, subject, chapter, difficulty, questionCount, board, stream, medium, excludeQuestions, isTopUp, skipExplanations, bilingual, chunkIndex, totalChunks, jobId } = req.body;
+        safeJobId = String(jobId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
         const shouldSkipExplanations = Boolean(skipExplanations);
         const safeChunkIdx = Math.max(0, Math.floor(Number(chunkIndex) || 0));
         const safeTotalChunks = Math.max(1, Math.min(6, Math.floor(Number(totalChunks) || 1)));
@@ -1995,6 +2043,7 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
                 transaction.set(userRef, { credits: finalRemainingCredits }, { merge: true });
             });
             creditsDeducted = true;
+            await saveGenJobState(userId, safeJobId, { status: 'processing', route: 'custom_pdf' });
         }
         // 1. STRICT INPUT SANITIZATION (STOPS PROMPT INJECTION & BILL BURN)
         const cleanField = (v, max) => String(v || '').replace(/[\r\n`{}[\]]+/g, ' ').trim().slice(0, max);
@@ -2275,6 +2324,13 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
             }
         }
 
+        await saveGenJobState(userId, safeJobId, {
+            status: 'done',
+            quizArray,
+            remainingCredits: finalRemainingCredits,
+            refundedCredits
+        });
+
         res.status(200).json({ success: true, quizArray, remainingCredits: finalRemainingCredits, refundedCredits });
     } catch (error) {
         console.error("🚨 Custom Generation Error:", error.message || error);
@@ -2310,12 +2366,13 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
                 console.error("🚨 Credit Refund Failed:", userId, requiredCredits, refundErr);
             }
         }
+        await saveGenJobState(userId, safeJobId, { status: 'failed', error: errorMessage });
         res.status(500).json({ success: false, error: errorMessage });
     }
 });
 
 // =======================================================================
-// 🔥 2. TEACHER CREATES A GROUP TEST 
+// 🔥 2. TEACHER CREATES A GROUP TEST
 // =======================================================================
 app.post('/api/v1/create-class', upload.array('files', 6), async (req, res) => {
     let requiredCredits = 0;
