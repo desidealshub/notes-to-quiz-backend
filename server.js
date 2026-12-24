@@ -182,6 +182,7 @@ const couponLimiter = rateLimit({
     legacyHeaders: false
 });
 app.use('/api/v1/check-coupon', couponLimiter);
+app.use('/api/v1/check-addon-coupon', couponLimiter);
 
 // ==========================================
 // --- INITIALIZE RAZORPAY & AI CLIENT ---
@@ -1082,9 +1083,57 @@ app.get('/api/v1/admin/metrics', async (req, res) => {
 });
 
 // =======================================================================
-// ✨ ONE-TIME ₹50 BRANDING ADD-ON (CUSTOM HEADER BANNER + MULTI-PAGE WATERMARK)
-// Strictly for ₹199 Elite & ₹499 Institute users — Verified per UID
+// ✨ ONE-TIME ₹149 ALL-IN-ONE LIFETIME PASS (WHITE-LABEL HEADER + LOGO + WATERMARK + PPT)
+// Supports Firestore Coupons with Expiry Date (validUntil: "YYYY-MM-DD")
 // =======================================================================
+const ADDON_BASE_PRICE = 149;
+
+async function resolveAddonCoupon(rawCode) {
+    const safeCode = xss(String(rawCode || '').trim().toUpperCase().slice(0, 40));
+    if (!safeCode) return { ok: false, error: "Please enter a coupon code." };
+
+    const couponDoc = await db.collection('coupons').doc(safeCode).get();
+    if (!couponDoc.exists) return { ok: false, error: "Invalid coupon code." };
+
+    const d = couponDoc.data() || {};
+    if (!d.isActive) return { ok: false, error: "This coupon code is inactive." };
+
+    // Optional expiry check in IST (format: "2027-01-01" — valid through end of that date)
+    if (d.validUntil) {
+        const todayIST = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+        const expiryStr = (typeof d.validUntil.toDate === 'function')
+            ? new Date(d.validUntil.toDate().getTime() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10)
+            : String(d.validUntil).trim().slice(0, 10);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(expiryStr) && todayIST > expiryStr) {
+            return { ok: false, error: `This offer expired on ${expiryStr}.` };
+        }
+    }
+
+    const validFor = Array.isArray(d.validFor) ? d.validFor.map(Number) : [];
+    if (!validFor.includes(ADDON_BASE_PRICE)) {
+        return { ok: false, error: `This code is not valid for the ₹${ADDON_BASE_PRICE} Lifetime Pass.` };
+    }
+
+    const discountPercent = Math.min(Math.max(Number(d.discountPercent) || 0, 0), 90);
+    const discountAmount = Math.round((ADDON_BASE_PRICE * discountPercent) / 100);
+    const finalAmount = Math.max(1, ADDON_BASE_PRICE - discountAmount);
+    return { ok: true, code: safeCode, originalAmount: ADDON_BASE_PRICE, discountPercent, discountAmount, finalAmount };
+}
+
+app.post('/api/v1/check-addon-coupon', async (req, res) => {
+    try {
+        if (!req.user || req.user.uid === 'guest_user') {
+            return res.status(401).json({ success: false, error: "Please log in first." });
+        }
+        const check = await resolveAddonCoupon(req.body && req.body.couponCode);
+        if (!check.ok) return res.status(400).json({ success: false, error: check.error });
+        res.status(200).json({ success: true, ...check });
+    } catch (error) {
+        console.error("🚨 Check Add-On Coupon Error:", error);
+        res.status(500).json({ success: false, error: "Could not verify coupon right now." });
+    }
+});
+
 app.post('/api/v1/create-addon-order', async (req, res) => {
     try {
         if (!req.user || req.user.uid === 'guest_user') {
@@ -1096,28 +1145,38 @@ app.post('/api/v1/create-addon-order', async (req, res) => {
         const plan = String(uData.plan || 'Free').trim();
 
         if (plan !== 'Elite' && plan !== 'Institute' && uid !== 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2') {
-            return res.status(403).json({ success: false, error: "This ₹50 add-on is available for ₹199 Elite and ₹499 Institute users." });
+            return res.status(403).json({ success: false, error: "This ₹149 Lifetime Pass is available for ₹199 Elite and ₹499 Institute users." });
         }
-        if (uData.brandingAddonUnlocked === true) {
+        if (uData.brandingAddonUnlocked === true && uData.pptAddonUnlocked === true) {
             return res.status(200).json({ success: true, alreadyUnlocked: true });
         }
 
+        let finalAmount = ADDON_BASE_PRICE;
+        let appliedCoupon = 'NONE';
+        if (req.body && req.body.couponCode && String(req.body.couponCode).trim()) {
+            const check = await resolveAddonCoupon(req.body.couponCode);
+            if (!check.ok) return res.status(400).json({ success: false, error: check.error });
+            finalAmount = check.finalAmount;
+            appliedCoupon = check.code;
+        }
+
         const order = await razorpay.orders.create({
-            amount: 50 * 100, // Strictly ₹50 server-side
+            amount: Math.round(finalAmount * 100),
             currency: 'INR',
-            receipt: `brnd_${Date.now()}`,
+            receipt: `std_${Date.now()}`,
             notes: {
                 uid,
                 userEmail: req.user.email || uData.email || '',
-                addonType: 'custom_branding_50',
-                originalPlan: '50'
+                addonType: 'studio_all_149',
+                originalPlan: String(ADDON_BASE_PRICE),
+                couponUsed: appliedCoupon
             }
         });
 
-        res.status(200).json({ success: true, order });
+        res.status(200).json({ success: true, order, finalAmount, appliedCoupon });
     } catch (error) {
         console.error("🚨 Create Add-On Order Error:", error);
-        res.status(500).json({ success: false, error: "Could not create ₹50 add-on order." });
+        res.status(500).json({ success: false, error: "Could not create ₹149 pass order." });
     }
 });
 
@@ -1154,7 +1213,7 @@ app.post('/api/v1/verify-addon-payment', async (req, res) => {
         if (Number(rzpPayment.amount) < Number(rzpOrder.amount)) {
             return res.status(400).json({ success: false, error: "Paid amount mismatch." });
         }
-        if (notes.uid !== uid || notes.addonType !== 'custom_branding_50') {
+        if (notes.uid !== uid || (notes.addonType !== 'studio_all_149' && notes.addonType !== 'custom_branding_50')) {
             return res.status(403).json({ success: false, error: "Order mismatch detected." });
         }
 
@@ -1164,18 +1223,17 @@ app.post('/api/v1/verify-addon-payment', async (req, res) => {
         await db.runTransaction(async (transaction) => {
             const existing = await transaction.get(payDocRef);
             if (existing.exists) {
-                // Idempotent: Webhook already processed it — still guarantee user flag is true
-                transaction.set(userRef, { brandingAddonUnlocked: true }, { merge: true });
+                transaction.set(userRef, { brandingAddonUnlocked: true, pptAddonUnlocked: true }, { merge: true });
                 return;
             }
             transaction.set(payDocRef, {
                 uid,
                 email: req.user.email || notes.userEmail || '',
-                originalPlan: 50,
-                planName: 'Header & Watermark Add-On',
-                addonType: 'custom_branding_50',
-                amountPaid: Number(rzpOrder.amount || 5000) / 100,
-                couponUsed: 'ADDON_50',
+                originalPlan: ADDON_BASE_PRICE,
+                planName: 'All-in-One Branding & PPT Pass',
+                addonType: 'studio_all_149',
+                amountPaid: Number(rzpPayment.amount || rzpOrder.amount || 14900) / 100,
+                couponUsed: notes.couponUsed || 'NONE',
                 razorpay_order_id,
                 razorpay_payment_id,
                 source: 'app_verify',
@@ -1183,7 +1241,9 @@ app.post('/api/v1/verify-addon-payment', async (req, res) => {
             });
             transaction.set(userRef, {
                 brandingAddonUnlocked: true,
+                pptAddonUnlocked: true,
                 brandingAddonPaymentId: razorpay_payment_id,
+                pptAddonPaymentId: razorpay_payment_id,
                 lastUpdated: admin.firestore.FieldValue.serverTimestamp()
             }, { merge: true });
         });
@@ -1194,7 +1254,6 @@ app.post('/api/v1/verify-addon-payment', async (req, res) => {
         res.status(500).json({ success: false, error: "Verification failed. If money was deducted, it unlocks automatically." });
     }
 });
-
 // =======================================================================
 // 📽️ ONE-TIME ₹100 LIFETIME SMARTBOARD PPT EXPORT ADD-ON
 // Strictly for ₹199 Elite & ₹499 Institute users — Verified per UID
@@ -2777,15 +2836,15 @@ function sanitizeQuestionsPayload(rawQuestions, maxAllowed) {
 async function assertPdfStudioAccess(req) {
     if (!req.user || req.user.uid === 'guest_user') return { ok: false, status: 401, error: "Please log in first." };
     const isSuper = (req.user.uid === 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2' || req.user.email === 'shishirk0401@gmail.com');
-    if (isSuper) return { ok: true };
+    if (isSuper) return { ok: true, brandingUnlocked: true };
     const uDoc = await db.collection('users').doc(req.user.uid).get();
-    const plan = uDoc.exists ? String(uDoc.data().plan || 'Free') : 'Free';
+    const uData = uDoc.exists ? (uDoc.data() || {}) : {};
+    const plan = String(uData.plan || 'Free');
     if (plan !== 'Elite' && plan !== 'Institute') {
         return { ok: false, status: 403, error: "🔒 PDF Studio requires ₹199 Elite or ₹499 Institute plan." };
     }
-    return { ok: true };
+    return { ok: true, brandingUnlocked: Boolean(uData.brandingAddonUnlocked || uData.pptAddonUnlocked) };
 }
-
 app.get('/api/v1/pdf-papers', async (req, res) => {
     try {
         const access = await assertPdfStudioAccess(req);
@@ -2900,6 +2959,22 @@ app.post('/api/v1/pdf-papers', async (req, res) => {
             qFontSize: Math.min(13, Math.max(7.5, Number(rawMeta.qFontSize) || 8.8)),
             qGapMm: Math.min(6, Math.max(0.6, Number(rawMeta.qGapMm) || 1.8))
         };
+
+        // 🛡️ Zero-Trust Brand Lock: Unpaid users cannot spoof coaching name/address/logo via DevTools
+        if (!access.brandingUnlocked) {
+            cleanMeta.instituteName = 'NOTES TO QUIZ';
+            cleanMeta.instituteSub = 'Manpur, Gaya (Bihar) • notestoquiz.in';
+            cleanMeta.customFooterText = 'Manpur, Gaya (Bihar) • notestoquiz.in';
+            cleanMeta.omrInstitute = 'NOTES TO QUIZ';
+            cleanMeta.omrAddress = 'Manpur, Gaya (Bihar)';
+            cleanMeta.logoDataUrl = '';
+            cleanMeta.logoLayout = 'none';
+            cleanMeta.watermarkEnabled = false;
+            cleanMeta.topLeftTag = '';
+            cleanMeta.classBannerLine = '';
+            cleanMeta.boardBadgeText = '';
+            cleanMeta.headerBorderBox = false;
+        }
 
         const validModes = ['draft', 'live', 'solution_only', 'hidden'];
         const safeMode = validModes.includes(req.body.linkedMode) ? req.body.linkedMode : 'draft';
@@ -4991,23 +5066,23 @@ app.post('/api/razorpay-webhook', async (req, res) => {
             });
             console.log(`✅ [WEBHOOK] Unlocked test ${testCode} for student ${uid} (${paymentId})`);
         }
-        // CASE C: One-Time ₹50 Custom Header & Watermark Add-On
-        else if (notes.addonType === 'custom_branding_50') {
+        // CASE C: One-Time ₹149 All-in-One Branding & PPT Pass (also handles legacy custom_branding_50)
+        else if (notes.addonType === 'studio_all_149' || notes.addonType === 'custom_branding_50') {
             const userRef = db.collection('users').doc(uid);
             await db.runTransaction(async (transaction) => {
                 const existing = await transaction.get(payDocRef);
                 if (existing.exists) {
-                    transaction.set(userRef, { brandingAddonUnlocked: true }, { merge: true });
+                    transaction.set(userRef, { brandingAddonUnlocked: true, pptAddonUnlocked: true }, { merge: true });
                     return;
                 }
                 transaction.set(payDocRef, {
                     uid,
                     email: notes.userEmail || '',
-                    originalPlan: 50,
-                    planName: 'Header & Watermark Add-On',
-                    addonType: 'custom_branding_50',
-                    amountPaid: actualPaidRupees || 50,
-                    couponUsed: 'ADDON_50',
+                    originalPlan: ADDON_BASE_PRICE,
+                    planName: 'All-in-One Branding & PPT Pass',
+                    addonType: 'studio_all_149',
+                    amountPaid: actualPaidRupees || ADDON_BASE_PRICE,
+                    couponUsed: notes.couponUsed || 'NONE',
                     razorpay_order_id: orderId,
                     razorpay_payment_id: paymentId,
                     source: 'webhook',
@@ -5015,11 +5090,13 @@ app.post('/api/razorpay-webhook', async (req, res) => {
                 });
                 transaction.set(userRef, {
                     brandingAddonUnlocked: true,
+                    pptAddonUnlocked: true,
                     brandingAddonPaymentId: paymentId,
+                    pptAddonPaymentId: paymentId,
                     lastUpdated: admin.firestore.FieldValue.serverTimestamp()
                 }, { merge: true });
             });
-            console.log(`✅ [WEBHOOK] Unlocked ₹50 Branding Add-On for user ${uid} (${paymentId})`);
+            console.log(`✅ [WEBHOOK] Unlocked ₹149 All-in-One Studio Pass for user ${uid} (${paymentId})`);
         }
         // CASE D: One-Time ₹100 Lifetime Smartboard PPT Export Add-On
         else if (notes.addonType === 'ppt_export_100') {
