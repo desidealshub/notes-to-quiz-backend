@@ -853,10 +853,60 @@ async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, batchOffset =
         if (allowPartial && merged.length === prevCount) break;
     }
 
-    // 🔁 STRICT AUTO-REFILL LOOP (Skipped in mark-filter mode so AI never pads unticked/crossed Qs!)
+    // 🔁 SMART AUTO-REFILL LOOP (Fixes 21/25 shortfalls in BOTH Auto-AI & Manual-Key modes; skipped only in mark-filter mode)
+    const addRelaxedRefillQuestions = (arr) => {
+        if (!Array.isArray(arr)) return;
+        arr.forEach((q) => {
+            if (!q || !q.question || hasDuplicateOptions(q)) return;
+            const normKey = String(q.question)
+                .toLowerCase()
+                .replace(/<[^>]+>/g, '')
+                .replace(/\s+/g, '')
+                .replace(/[.,?!:;'"`~()]/g, '')
+                .slice(0, 140);
+            if (seenKeys.has(normKey)) return;
+            seenKeys.add(normKey);
+            existingMetaList.push({ tokens: extractMeaningfulTokens(q.question), ans: getNormalizedAnswerValue(q) });
+            merged.push(q);
+        });
+    };
+
+    if (skipDedup && !allowPartial && merged.length < totalCount && (Date.now() - startedAt) < 76000) {
+        // Manual-Key OCR missed a few questions -> run 1 targeted recovery pass for remaining Qs
+        const deficit = totalCount - merged.length;
+        if (deficit > 0 && deficit <= 25) {
+            try {
+                const alreadyExtracted = merged.map((q, i) => `${i + 1}) ${String(q.question || '').replace(/<[^>]+>/g, '').trim().slice(0, 55)}`).join(' | ');
+                const recoveryParts = buildBatchParts({
+                    batchIndex: specs.length,
+                    totalBatches: specs.length + 1,
+                    batchCount: deficit,
+                    startQ: merged.length + 1,
+                    endQ: totalCount,
+                    focusDirective: `MISSING QUESTION RECOVERY: You extracted only ${merged.length} of ${totalCount} questions. Extract the remaining ${deficit} MISSED questions from the uploaded paper/key. DO NOT repeat these already extracted questions: ${alreadyExtracted}`
+                });
+                const recRes = await generateAIContent(recoveryParts, true, aiMeta);
+                const recArr = safeJSONParse(recRes.text);
+                if (Array.isArray(recArr)) {
+                    const existingStems = new Set(merged.map((q) => String(q.question || '').toLowerCase().replace(/\s+/g, '').slice(0, 80)));
+                    recArr.forEach((q) => {
+                        if (!q || !q.question) return;
+                        const k = String(q.question).toLowerCase().replace(/\s+/g, '').slice(0, 80);
+                        if (!existingStems.has(k)) {
+                            existingStems.add(k);
+                            merged.push(q);
+                        }
+                    });
+                }
+            } catch (recErr) {
+                console.warn('⚠️ Manual-key recovery pass skipped:', recErr?.message || recErr);
+            }
+        }
+    }
+
     let refillPass = 0;
-    while (!skipDedup && !allowPartial && merged.length < totalCount && refillPass < 2) {
-        if ((Date.now() - startedAt) > 84000) {
+    while (!skipDedup && !allowPartial && merged.length < totalCount && refillPass < 3) {
+        if ((Date.now() - startedAt) > 82000) {
             console.warn(`⏱️ Skipping refill pass ${refillPass + 1} to stay inside Cloudflare 100s timeout.`);
             break;
         }
@@ -864,17 +914,26 @@ async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, batchOffset =
         if (deficit > 40) break;
         refillPass++;
         try {
-            const askCount = Math.min(25, deficit + 5);
+            const askCount = Math.min(25, deficit + 6);
+            const angleHint = refillPass >= 2
+                ? `Use fresh angles (statement-based, true/false identification, application, numerical variation, or reverse concept) strictly grounded in the source material so EVERY item is distinct.`
+                : `Pick completely untouched concepts, sub-facts, formulas, or examples from the source.`;
             const refillParts = buildBatchParts({
                 batchIndex: specs.length + refillPass - 1,
                 totalBatches: specs.length + refillPass,
                 batchCount: askCount,
                 startQ: merged.length + 1,
                 endQ: totalCount,
-                focusDirective: `EXACT REFILL PASS ${refillPass}: Generate ${askCount} BRAND-NEW, 100% UNIQUE MCQs from completely untouched concepts/facts (strictly distinct options, zero overlap with list below).${buildAvoidText()}`
+                focusDirective: `EXACT REFILL PASS ${refillPass}: You MUST return EXACTLY ${askCount} BRAND-NEW MCQs (count items before finishing). ${angleHint} Zero repetition with list below.${buildAvoidText()}`
             });
             const refillRes = await generateAIContent(refillParts, true, aiMeta);
-            addUniqueQuestions(safeJSONParse(refillRes.text));
+            const parsedRefill = safeJSONParse(refillRes.text);
+            if (refillPass < 3) {
+                addUniqueQuestions(parsedRefill);
+            } else {
+                // Final pass on small uploaded pages: block exact duplicates & duplicate options, allow fresh-angle conceptual Qs
+                addRelaxedRefillQuestions(parsedRefill);
+            }
         } catch (refillErr) {
             console.warn(`⚠️ Auto-refill pass ${refillPass} skipped:`, refillErr?.message || refillErr);
             break;
@@ -2528,7 +2587,7 @@ app.post('/api/v1/create-class', upload.array('files', 6), async (req, res) => {
                 if (mode === 'manual-key') {
                     const rangeLine = classMarkFilter !== 'all'
                         ? `Extract up to ${batchCount} eligible questions obeying the Visual Mark Filter below in order, and assign the correct answer EXACTLY as provided in the uploaded Answer Key.`
-                        : `Extract ONLY questions numbered ${startQ} through ${endQ} (total ${batchCount} questions) in exact order, and assign the correct answer EXACTLY as provided in the uploaded Answer Key.`;
+                        : `Extract EVERY SINGLE question numbered ${startQ} through ${endQ} (EXACTLY ${batchCount} questions — do NOT skip any question) in exact order, and assign the correct answer EXACTLY as provided in the uploaded Answer Key.`;
                     prompt = `You are a strict data extraction bot. The attached files contain a Question Paper and an Answer Key.
                     CRITICAL INSTRUCTION: ${rangeLine}
                     ${classMarkInstruction}
@@ -2539,7 +2598,7 @@ app.post('/api/v1/create-class', upload.array('files', 6), async (req, res) => {
                 } else {
                     const countLine = classMarkFilter !== 'all'
                         ? `Generate/extract up to ${batchCount} MCQs STRICTLY obeying the Visual Mark Filter below.`
-                        : `Generate exactly ${batchCount} multiple choice questions (MCQs) STRICTLY based on this content.`;
+                        : `Generate EXACTLY ${batchCount} distinct multiple choice questions (MCQs) STRICTLY based on this content. COUNT YOUR ARRAY ITEMS BEFORE FINISHING — NEVER stop early at fewer than ${batchCount} items. If pages are concise, create distinct conceptual, statement-based, and application MCQs grounded in the notes.`;
                     prompt = `You are an expert academic examiner. Analyze the attached study notes/files.
                     ${countLine}
                     ${classMarkInstruction}
@@ -4711,7 +4770,7 @@ app.post('/api/v1/verify-micro-payment', async (req, res) => {
             ? examDoc.data().instructorUid
             : (rzpOrder.notes?.teacherUid || teacherUid || null);
 
-        const COMMISSION_RATE = 0.50;
+        const COMMISSION_RATE = 0.80;
         const teacherEarned = Number((actualPaidRupees * COMMISSION_RATE).toFixed(2));
 
         // 🛡️ ATOMIC TRANSACTION: Unlock + Teacher Credit + Payment Lock (Zero Double Credit)
@@ -5033,7 +5092,7 @@ app.post('/api/razorpay-webhook', async (req, res) => {
             const testCode = xss(String(notes.testCode).trim().toUpperCase());
             const examDoc = await db.collection('LiveExams').doc(testCode).get();
             const teacherUid = (examDoc.exists && examDoc.data().instructorUid) ? examDoc.data().instructorUid : (notes.teacherUid || null);
-            const teacherEarned = Number((actualPaidRupees * 0.50).toFixed(2));
+            const teacherEarned = Number((actualPaidRupees * 0.80).toFixed(2));
             const studentRef = db.collection('users').doc(uid);
 
             await db.runTransaction(async (transaction) => {
