@@ -4,7 +4,6 @@ const express = require('express');
 const Razorpay = require('razorpay');
 const cors = require('cors');
 const admin = require('firebase-admin');
-const nodemailer = require('nodemailer');
 const helmet = require('helmet');
 const hpp = require('hpp');
 const rateLimit = require('express-rate-limit');
@@ -35,17 +34,51 @@ const db = admin.firestore();
 const app = express();
 app.set('trust proxy', 1); // 🔥 Fixes the X-Forwarded-For Render warning
 
-// 🔥 NODEMAILER SETUP (BULLETPROOF CONFIGURATION) 🔥
-const transporter = nodemailer.createTransport({
-    host: 'smtp.gmail.com',
-    port: 465,
-    secure: true, // SSL encryption
-    auth: {
-        user: process.env.EMAIL_USER,
-        pass: process.env.EMAIL_PASS // 16-character App Password expected here
-    }
-});
+// 📧 OFFICIAL BREVO HTTP API HELPER (RENDER FREE + PAID COMPATIBLE)
+const OFFICIAL_SUPPORT_EMAIL = process.env.SUPPORT_EMAIL || 'support@notestoquiz.in';
 
+async function sendOfficialEmail({ toEmail, toName = '', subject, htmlContent, replyToEmail = OFFICIAL_SUPPORT_EMAIL }) {
+    const apiKey = process.env.BREVO_API_KEY;
+    if (!apiKey) {
+        console.error('🚨 BREVO_API_KEY missing in Render Environment');
+        return false;
+    }
+    if (!toEmail || !String(toEmail).includes('@')) return false;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+
+    try {
+        const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+            method: 'POST',
+            headers: {
+                'api-key': apiKey,
+                'Content-Type': 'application/json',
+                'Accept': 'application/json'
+            },
+            body: JSON.stringify({
+                sender: { name: 'Notes To Quiz Support', email: OFFICIAL_SUPPORT_EMAIL },
+                to: [{ email: String(toEmail).trim(), name: String(toName || toEmail).trim().slice(0, 80) }],
+                replyTo: { email: String(replyToEmail).trim(), name: 'Notes To Quiz Support' },
+                subject: String(subject).slice(0, 180),
+                htmlContent
+            }),
+            signal: controller.signal
+        });
+
+        if (!res.ok) {
+            const errTxt = await res.text().catch(() => 'Unknown error');
+            console.error(`🚨 Brevo API Failed (${res.status}):`, errTxt);
+            return false;
+        }
+        return true;
+    } catch (err) {
+        console.error('🚨 Brevo Request Error:', err.message);
+        return false;
+    } finally {
+        clearTimeout(timer);
+    }
+}
 // 🛡️ SECURE MULTER: Only Images/PDF, Max 3MB per file, Max 6 files (Stops 512MB Render OOM Crash)
 const ALLOWED_UPLOAD_MIMES = new Set([
     'image/jpeg',
@@ -1658,14 +1691,38 @@ app.post('/api/v1/support-ticket', async (req, res) => {
             createdAt: admin.firestore.FieldValue.serverTimestamp()
         });
 
-        // 🚀 Non-blocking email: DB me save hote hi turant response bhejo (Zero Button Hang)
-        transporter.sendMail({
-            from: process.env.EMAIL_USER,
-            to: process.env.EMAIL_USER,
-            subject: `🚨 New Support Ticket [${customTicketId}]: ${safeIssue}`,
-            text: `Ticket ID: ${customTicketId}\nName: ${activeUserName}\nEmail: ${activeUserEmail}\nIssue: ${safeIssue}\n\nDescription:\n${safeDesc}`
-        }).catch(emailError => {
-            console.error("🚨 Background email failed (ticket already saved):", emailError.message);
+        // 🚀 1. Student ko official confirmation mail (From: support@notestoquiz.in)
+        if (activeUserEmail && activeUserEmail.includes('@')) {
+            sendOfficialEmail({
+                toEmail: activeUserEmail,
+                toName: activeUserName,
+                subject: `Ticket Received [${customTicketId}] - Notes To Quiz Support`,
+                htmlContent: `
+                    <div style="font-family:sans-serif;line-height:1.6;color:#1e293b;">
+                        <p>Hi <b>${xss(activeUserName)}</b>,</p>
+                        <p>Your support request has been logged under Ticket ID <b>${customTicketId}</b> (${safeIssue}).</p>
+                        <p>Our team will review it and reply shortly. You can reply directly to this email to add more details.</p>
+                        <hr style="border:none;border-top:1px solid #e2e8f0;margin:16px 0;">
+                        <p style="font-size:12px;color:#64748b;">— NotesToQuiz Support Team (notestoquiz.in)</p>
+                    </div>`
+            });
+        }
+
+        // 🚀 2. Tumhare Zoho Inbox me alert (Reply dabate hi seedha student ko mail jayega)
+        sendOfficialEmail({
+            toEmail: OFFICIAL_SUPPORT_EMAIL,
+            toName: 'Notes To Quiz Admin',
+            replyToEmail: activeUserEmail && activeUserEmail.includes('@') ? activeUserEmail : OFFICIAL_SUPPORT_EMAIL,
+            subject: `🚨 New Ticket [${customTicketId}]: ${safeIssue}`,
+            htmlContent: `
+                <div style="font-family:sans-serif;line-height:1.6;color:#1e293b;">
+                    <p><b>Ticket ID:</b> ${customTicketId}<br>
+                    <b>Name:</b> ${xss(activeUserName)}<br>
+                    <b>Email:</b> ${xss(activeUserEmail)}<br>
+                    <b>Issue:</b> ${safeIssue}</p>
+                    <p><b>Description:</b><br>${safeDesc.replace(/\n/g, '<br>')}</p>
+                    <p style="font-size:12px;color:#64748b;">Tip: Click Reply in Zoho Mail to respond directly to the student, or reply from Admin Panel.</p>
+                </div>`
         });
 
         return res.status(200).json({
@@ -1679,6 +1736,62 @@ app.post('/api/v1/support-ticket', async (req, res) => {
         }
         console.error("Support Ticket Error:", error);
         res.status(500).json({ success: false, error: "Could not save the ticket." });
+    }
+});
+
+// 🛡️ ADMIN PANEL SE OFFICIAL SUPPORT REPLY (FIRESTORE + BREVO EMAIL)
+app.post('/api/v1/admin/reply-ticket', async (req, res) => {
+    try {
+        const superUid = process.env.SUPERADMIN_UID || 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2';
+        if (!req.user || req.user.uid !== superUid) {
+            return res.status(403).json({ success: false, error: 'Superadmin access only.' });
+        }
+
+        const ticketId = String(req.body.ticketId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
+        const replyText = xss(String(req.body.reply || '').trim());
+        const status = ['Replied', 'Resolved', 'Closed'].includes(req.body.status) ? req.body.status : 'Replied';
+
+        if (!ticketId || replyText.length < 2 || replyText.length > 2000) {
+            return res.status(400).json({ success: false, error: 'Valid ticketId aur reply (2-2000 chars) chahiye.' });
+        }
+
+        const ticketRef = db.collection('SupportTickets').doc(ticketId);
+        const ticketDoc = await ticketRef.get();
+        if (!ticketDoc.exists) {
+            return res.status(404).json({ success: false, error: 'Ticket not found.' });
+        }
+
+        const tData = ticketDoc.data() || {};
+        await ticketRef.update({
+            adminReply: replyText,
+            status,
+            repliedAt: admin.firestore.FieldValue.serverTimestamp()
+        });
+
+        let emailSent = false;
+        if (tData.email && String(tData.email).includes('@')) {
+            emailSent = await sendOfficialEmail({
+                toEmail: tData.email,
+                toName: tData.name || 'Student',
+                replyToEmail: OFFICIAL_SUPPORT_EMAIL,
+                subject: `Re: [${ticketId}] ${tData.issueType || 'Support Query'} - NotesToQuiz`,
+                htmlContent: `
+                    <div style="font-family:sans-serif;line-height:1.6;color:#1e293b;">
+                        <p>Hi <b>${xss(tData.name || 'Student')}</b>,</p>
+                        <p>${replyText.replace(/\n/g, '<br>')}</p>
+                        <hr style="border:none;border-top:1px solid #e2e8f0;margin:16px 0;">
+                        <p style="font-size:12px;color:#64748b;">
+                            Ticket ID: <b>${ticketId}</b> • Status: <b>${status}</b><br>
+                            Need more help? Simply reply to this email.
+                        </p>
+                    </div>`
+            });
+        }
+
+        return res.status(200).json({ success: true, emailSent });
+    } catch (error) {
+        console.error('🚨 Admin Ticket Reply Error:', error.message);
+        return res.status(500).json({ success: false, error: 'Server error while sending reply.' });
     }
 });
 // 🔥 FETCH PREVIOUS SUPPORT TICKETS (ZERO-INDEX CRASH + IST DATE/TIME + ADMIN REPLY) 🔥
