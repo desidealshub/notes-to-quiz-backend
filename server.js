@@ -464,6 +464,24 @@ function safeJSONParse(str) {
     }
 }
 
+// =========================================================================
+// 🎯 STRICT ANSWER NORMALIZER + SMART OPTION SHUFFLER + SERVER GRADER
+// =========================================================================
+function normalizeAnswerLetter(rawAns, optionsObj) {
+    const s = String(rawAns == null ? '' : rawAns).trim();
+    if (!s) return '';
+    const m = s.match(/^(?:option\s*)?\(?([A-Da-d])\)?[\.\):]?$/i);
+    if (m) return m[1].toUpperCase();
+    if (optionsObj && typeof optionsObj === 'object') {
+        const low = s.toLowerCase();
+        for (const k of ['A', 'B', 'C', 'D']) {
+            if (optionsObj[k] && String(optionsObj[k]).trim().toLowerCase() === low) return k;
+        }
+    }
+    return s.toUpperCase();
+}
+
+// (Options balanced by balanceMcqOptions() & graded strictly by gradeQuizServerSide() below)
 // =======================================================================
 // ⚡ ZERO-DUPLICATE SEQUENTIAL BATCH ENGINE + SMART FUZZY DEDUP + EXACT REFILL
 // =======================================================================
@@ -605,7 +623,17 @@ function balanceMcqOptions(quizArray) {
     const counts = { A: 0, B: 0, C: 0, D: 0 };
     const recent = [];
 
-    return quizArray.map((q) => {
+    return quizArray.map((rawQ) => {
+        if (!rawQ) return rawQ;
+        const qType = String(rawQ.type || 'single').toLowerCase();
+        const cleanAns = qType === 'integer'
+            ? String(rawQ.correctAnswer ?? '').trim()
+            : (qType === 'multiple'
+                ? String(rawQ.correctAnswer || '').split(',').map((x) => normalizeAnswerLetter(x, rawQ.options)).filter(Boolean).sort().join(',')
+                : normalizeAnswerLetter(rawQ.correctAnswer, rawQ.options));
+
+        const q = cleanAns ? { ...rawQ, correctAnswer: cleanAns } : rawQ;
+
         if (isUnshufflableMcq(q)) {
             const existingKey = String((q && q.correctAnswer) || '').trim().toUpperCase();
             if (counts[existingKey] !== undefined) {
@@ -620,21 +648,20 @@ function balanceMcqOptions(quizArray) {
         const lastTwoSame = recent.length === 2 && recent[0] === recent[1];
         const blockedLetter = lastTwoSame ? recent[1] : null;
 
-        // Pick from least-used letters (excluding blockedLetter) with random tie-break
+        // Pick from least-used letters (excluding blockedLetter) with crypto-grade randomness
         const candidates = keys.filter((k) => k !== blockedLetter);
         const minCount = Math.min(...candidates.map((k) => counts[k]));
         const bestPool = candidates.filter((k) => counts[k] === minCount);
-        const targetKey = bestPool[Math.floor(Math.random() * bestPool.length)];
+        const targetKey = bestPool[crypto.randomInt(0, bestPool.length)];
 
         const correctVal = q.options[oldCorrect];
         const distractors = keys.filter((k) => k !== oldCorrect).map((k) => q.options[k]);
 
         // Fisher-Yates shuffle the 3 distractors
         for (let i = distractors.length - 1; i > 0; i--) {
-            const j = Math.floor(Math.random() * (i + 1));
+            const j = crypto.randomInt(0, i + 1);
             [distractors[i], distractors[j]] = [distractors[j], distractors[i]];
         }
-
         const newOptions = {};
         let dIdx = 0;
         for (const k of keys) {
@@ -3806,6 +3833,7 @@ app.get('/api/v1/student-workspace/:teacherUid', async (req, res) => {
             teacherByLine: tData.workspaceByLine || "",
             teacherContact: tData.workspaceContact || "",
             teacherLogo: tData.workspaceLogo || "",
+            teacherBanner: tData.workspaceBanner || "",
             tests
         });
     } catch (error) {
@@ -3949,11 +3977,13 @@ app.get('/api/v1/teacher/student-progress/:studentUid', async (req, res) => {
 // =======================================================================
 function gradeQuizServerSide(officialQuizData, userAnswersObj) {
     const safeAnswers = (userAnswersObj && typeof userAnswersObj === 'object') ? userAnswersObj : {};
+    const list = Array.isArray(officialQuizData) ? officialQuizData : [];
     let correct = 0, wrong = 0, skipped = 0;
 
-    officialQuizData.forEach((q, index) => {
+    list.forEach((q, index) => {
+        if (!q) return;
         const ans = safeAnswers[index] !== undefined ? safeAnswers[index] : safeAnswers[String(index)];
-        const qType = q.type || 'single';
+        const qType = String(q.type || 'single').toLowerCase();
 
         if (ans === undefined || ans === null || String(ans).trim() === '') {
             skipped++;
@@ -3962,20 +3992,27 @@ function gradeQuizServerSide(officialQuizData, userAnswersObj) {
 
         let isCorrect = false;
         if (qType === 'multiple') {
-            const userSorted = String(ans).split(',').map(s => s.trim().toUpperCase()).filter(Boolean).sort().join(',');
-            const correctSorted = String(q.correctAnswer || '').split(',').map(s => s.trim().toUpperCase()).filter(Boolean).sort().join(',');
-            isCorrect = userSorted === correctSorted;
+            const userSorted = String(ans).split(',').map(s => normalizeAnswerLetter(s, q.options)).filter(Boolean).sort().join(',');
+            const correctSorted = String(q.correctAnswer || '').split(',').map(s => normalizeAnswerLetter(s, q.options)).filter(Boolean).sort().join(',');
+            isCorrect = Boolean(correctSorted) && userSorted === correctSorted;
+        } else if (qType === 'integer') {
+            const uNum = Number(String(ans).trim());
+            const cNum = Number(String(q.correctAnswer ?? '').trim());
+            isCorrect = (Number.isFinite(uNum) && Number.isFinite(cNum))
+                ? uNum === cNum
+                : String(ans).trim() === String(q.correctAnswer ?? '').trim();
         } else {
-            isCorrect = String(ans).trim().toUpperCase() === String(q.correctAnswer || '').trim().toUpperCase();
+            const uNorm = normalizeAnswerLetter(ans, q.options);
+            const cNorm = normalizeAnswerLetter(q.correctAnswer, q.options);
+            isCorrect = Boolean(cNorm) && uNorm === cNorm;
         }
 
         if (isCorrect) correct++;
         else wrong++;
     });
 
-    return { correct, wrong, skipped, total: officialQuizData.length };
+    return { correct, wrong, skipped, total: list.length };
 }
-
 app.post('/api/v1/save-history', async (req, res) => {
     try {
         const { subject, time, quizData, userAnswers, flaggedQuestions, testType, groupCode, candidateDetails, isReattempt } = req.body;
@@ -4117,7 +4154,8 @@ app.post('/api/v1/save-history', async (req, res) => {
             userAnswers: (userAnswers && typeof userAnswers === 'object') ? userAnswers : {},
             flaggedQuestions: Array.isArray(flaggedQuestions) ? flaggedQuestions : [],
             forcedByAntiCheat: Boolean(req.body.forcedByAntiCheat || false),
-            cheatQuestionNumber: req.body.cheatQuestionNumber || null,
+            cheatQuestionNumber: req.body.cheatQuestionNumber ? Number(req.body.cheatQuestionNumber) : null,
+            cheatReason: xss(String(req.body.cheatReason || '').trim().slice(0, 80)),
             createdAt: admin.firestore.FieldValue.serverTimestamp()
         });
 
@@ -4199,41 +4237,74 @@ app.get('/api/v1/class-analytics/:code', async (req, res) => {
             db.collection('LiveExams').doc(classCode).get(),
             db.collection('history')
                 .where('groupCode', '==', classCode)
-                .select('candidateDetails', 'score', 'time', 'createdAt', 'userAnswers')
+                .select('candidateDetails', 'score', 'time', 'createdAt', 'userAnswers', 'userId', 'isReattempt', 'forcedByAntiCheat', 'cheatQuestionNumber', 'cheatReason')
                 .get()
         ]);
 
         if (!classDoc.exists) {
             return res.status(404).json({ success: false, error: "Class code not found." });
         }
-        
+
         const classData = classDoc.data();
         if (classData.instructorUid !== req.user.uid) {
             return res.status(403).json({ success: false, error: "Access Denied." });
         }
 
+        const normalizedQuizData = Array.isArray(classData.quizData)
+            ? classData.quizData.map((q) => {
+                if (!q) return q;
+                const qType = String(q.type || 'single').toLowerCase();
+                if (qType === 'integer') return q;
+                const cleanAns = qType === 'multiple'
+                    ? String(q.correctAnswer || '').split(',').map((x) => normalizeAnswerLetter(x, q.options)).filter(Boolean).sort().join(',')
+                    : normalizeAnswerLetter(q.correctAnswer, q.options);
+                return { ...q, correctAnswer: cleanAns || q.correctAnswer };
+            })
+            : [];
+
+        const rawDocs = [];
+        historySnapshot.forEach((doc) => {
+            const data = doc.data() || {};
+            if (data.isReattempt === true) return;
+            const createdMs = data.createdAt && data.createdAt.toDate ? data.createdAt.toDate().getTime() : 0;
+            rawDocs.push({ docId: doc.id, createdMs, data });
+        });
+        // Keep earliest official submission per student UID (prevents double-submit duplicate rows)
+        rawDocs.sort((a, b) => a.createdMs - b.createdMs);
+        const seenUids = new Set();
+
         let studentResults = [];
         let totalScoreSum = 0;
 
-        historySnapshot.forEach(doc => {
-            const data = doc.data();
-            const numericScore = Number(data.score) || 0;
+        rawDocs.forEach(({ docId, data }) => {
+            const sUid = data.userId || docId;
+            if (seenUids.has(sUid)) return;
+            seenUids.add(sUid);
+
+            const hasAnswersObj = data.userAnswers && typeof data.userAnswers === 'object' && Object.keys(data.userAnswers).length > 0;
+            const numericScore = (hasAnswersObj && normalizedQuizData.length > 0)
+                ? gradeQuizServerSide(normalizedQuizData, data.userAnswers).correct
+                : (Number(data.score) || 0);
             totalScoreSum += numericScore;
 
             studentResults.push({
-                docId: doc.id,
+                docId,
+                userId: sUid,
                 name: data.candidateDetails?.name || "Unknown",
                 rollNo: data.candidateDetails?.rollNo || "N/A",
                 batch: data.candidateDetails?.batchTime || "N/A",
                 phone: data.candidateDetails?.phone || "N/A",
                 score: numericScore,
                 timeTaken: data.time || "Unknown",
+                forcedByAntiCheat: Boolean(data.forcedByAntiCheat),
+                cheatQuestionNumber: data.cheatQuestionNumber || null,
+                cheatReason: data.cheatReason || '',
                 submittedAt: data.createdAt ? (data.createdAt.toDate ? data.createdAt.toDate().toISOString() : data.createdAt) : null,
                 userAnswers: data.userAnswers || {}
             });
         });
 
-        const totalQs = Array.isArray(classData.quizData) ? classData.quizData.length : 0;
+        const totalQs = normalizedQuizData.length;
 
         res.status(200).json({
             success: true,
@@ -4242,7 +4313,7 @@ app.get('/api/v1/class-analytics/:code', async (req, res) => {
                 totalStudents: studentResults.length,
                 averagePercentage: totalQs > 0 ? ((studentResults.length > 0 ? (totalScoreSum / studentResults.length) : 0) / totalQs * 100).toFixed(1) : 0,
                 maxScore: totalQs,
-                quizData: classData.quizData,
+                quizData: normalizedQuizData,
                 students: studentResults
             }
         });
@@ -4267,8 +4338,7 @@ app.get('/api/v1/leaderboard/:code', async (req, res) => {
         const reqUid = req.user.uid;
         const [classDoc, historySnapshot] = await Promise.all([
             db.collection('LiveExams').doc(classCode).get(),
-            // 🔥 FIX 1: 'userId' aur 'isReattempt' ko select() mein add kiya!
-            db.collection('history').where('groupCode', '==', classCode).select('candidateDetails', 'score', 'time', 'userId', 'isReattempt').get()
+            db.collection('history').where('groupCode', '==', classCode).select('candidateDetails', 'score', 'time', 'userId', 'isReattempt', 'userAnswers', 'createdAt').get()
         ]);
         if (!classDoc.exists) {
             return res.status(404).json({ success: false, error: "Class not found." });
@@ -4282,23 +4352,37 @@ app.get('/api/v1/leaderboard/:code', async (req, res) => {
             return res.status(404).json({ success: false, error: "Class not found." });
         }
 
+        const officialQs = Array.isArray(classData.quizData) ? classData.quizData : [];
+        const rawHist = [];
+        historySnapshot.forEach(doc => {
+            const d = doc.data() || {};
+            if (d.isReattempt === true) return;
+            const createdMs = d.createdAt && d.createdAt.toDate ? d.createdAt.toDate().getTime() : 0;
+            rawHist.push({ docId: doc.id, createdMs, d });
+        });
+        rawHist.sort((a, b) => a.createdMs - b.createdMs);
+
         let students = [];
         let totalScoreSum = 0;
+        const seenLbUids = new Set();
 
-        historySnapshot.forEach(doc => {
-            const d = doc.data();
-            if (d.isReattempt === true) return; // Practice re-attempts ko rank mein mat gino
+        rawHist.forEach(({ docId, d }) => {
+            const sUid = d.userId || docId;
+            if (seenLbUids.has(sUid)) return;
+            seenLbUids.add(sUid);
 
-            const sc = Number(d.score) || 0;
+            const hasAns = d.userAnswers && typeof d.userAnswers === 'object' && Object.keys(d.userAnswers).length > 0;
+            const sc = (hasAns && officialQs.length > 0)
+                ? gradeQuizServerSide(officialQs, d.userAnswers).correct
+                : (Number(d.score) || 0);
             totalScoreSum += sc;
             students.push({
-                uid: d.userId || doc.id,
+                uid: sUid,
                 name: d.candidateDetails?.name || "Student",
                 score: sc,
                 timeTaken: d.time || "00:00"
             });
         });
-
         // 🛡️ ANTI-SCRAPE CHECK: Only teacher, enrolled students, or students who attempted this test can view rankings
         const hasAttempted = students.some(s => s.uid === reqUid);
         if (!isOwner && !isSuper && !hasAttempted && classData.instructorUid) {
