@@ -4372,14 +4372,17 @@ app.get('/api/v1/leaderboard/:code', async (req, res) => {
             seenLbUids.add(sUid);
 
             const hasAns = d.userAnswers && typeof d.userAnswers === 'object' && Object.keys(d.userAnswers).length > 0;
-            const sc = (hasAns && officialQs.length > 0)
-                ? gradeQuizServerSide(officialQs, d.userAnswers).correct
-                : (Number(d.score) || 0);
+            const gradedRow = (hasAns && officialQs.length > 0)
+                ? gradeQuizServerSide(officialQs, d.userAnswers)
+                : { correct: Number(d.score) || 0, wrong: Math.max(0, officialQs.length - (Number(d.score) || 0)), skipped: 0 };
+            const sc = gradedRow.correct;
             totalScoreSum += sc;
             students.push({
                 uid: sUid,
                 name: d.candidateDetails?.name || "Student",
                 score: sc,
+                wrong: gradedRow.wrong,
+                skipped: gradedRow.skipped,
                 timeTaken: d.time || "00:00"
             });
         });
@@ -4409,8 +4412,8 @@ app.get('/api/v1/leaderboard/:code', async (req, res) => {
 
         for (let i = 0; i < students.length; i++) {
             if (previousScore !== null && students[i].score < previousScore) {
-                currentRank++;
-            }
+    currentRank = i + 1;
+}
 
             // 🛡️ ZERO UID LEAK: Send UID ONLY for the requesting user themselves so (You) works without exposing others
             const isSelf = Boolean(reqUid && students[i].uid === reqUid);
@@ -4419,6 +4422,8 @@ app.get('/api/v1/leaderboard/:code', async (req, res) => {
                 uid: isSelf ? reqUid : null,
                 name: students[i].name,
                 score: students[i].score,
+                wrong: students[i].wrong,
+                skipped: students[i].skipped,
                 time: students[i].timeTaken
             };
             rankedStudents.push(rankObj);
