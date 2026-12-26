@@ -362,12 +362,12 @@ const verifyAuthToken = async (req, res, next) => {
             const decodedToken = await admin.auth().verifyIdToken(token);
             req.user = { uid: decodedToken.uid, email: decodedToken.email, name: decodedToken.name || 'User' };
         } else {
-            req.user = { uid: 'guest_user', email: 'guest@desidealshub.com', name: 'Guest' };
+            req.user = { uid: 'guest_user', email: 'guest@notestoquiz.in', name: 'Guest' };
         }
         next();
     } catch (error) {
         console.warn("⚠️ Auth token verification failed, falling back to guest:", error.message);
-        req.user = { uid: 'guest_user', email: 'guest@desidealshub.com', name: 'Guest' };
+        req.user = { uid: 'guest_user', email: 'guest@notestoquiz.in', name: 'Guest' };
         next();
     }
 };
