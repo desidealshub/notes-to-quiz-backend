@@ -3852,6 +3852,16 @@ app.post('/api/v1/teacher/workspace-branding', async (req, res) => {
                 return res.status(400).json({ success: false, error: "Logo must be a valid compressed PNG/JPG/WEBP under 40KB." });
             }
         }
+        if (req.body.workspaceBanner !== undefined) {
+            const rawBanner = String(req.body.workspaceBanner || '').trim();
+            if (rawBanner === '') {
+                updates.workspaceBanner = '';
+            } else if (/^data:image\/(png|jpeg|webp);base64,/.test(rawBanner) && rawBanner.length <= 130000) {
+                updates.workspaceBanner = rawBanner;
+            } else {
+                return res.status(400).json({ success: false, error: "Banner must be a valid compressed image under 95KB." });
+            }
+        }
 
         await db.collection('users').doc(uid).set(updates, { merge: true });
         res.status(200).json({
@@ -3859,7 +3869,8 @@ app.post('/api/v1/teacher/workspace-branding', async (req, res) => {
             coachingName: updates.coachingName || uData.coachingName || uData.name || '',
             workspaceByLine: updates.workspaceByLine !== undefined ? updates.workspaceByLine : (uData.workspaceByLine || ''),
             workspaceContact: updates.workspaceContact !== undefined ? updates.workspaceContact : (uData.workspaceContact || ''),
-            workspaceLogo: updates.workspaceLogo !== undefined ? updates.workspaceLogo : (uData.workspaceLogo || '')
+            workspaceLogo: updates.workspaceLogo !== undefined ? updates.workspaceLogo : (uData.workspaceLogo || ''),
+            workspaceBanner: updates.workspaceBanner !== undefined ? updates.workspaceBanner : (uData.workspaceBanner || '')
         });
     } catch (error) {
         console.error("🚨 Teacher Branding Save Error:", error);
