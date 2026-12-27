@@ -1165,7 +1165,7 @@ app.post('/api/v1/admin/sync-auth-users', async (req, res) => {
 // 📊 SUPERADMIN ZERO-BLOAT METRICS (NO FULL QUIZDATA OR BASE64 LOGOS TRANSFERRED)
 app.get('/api/v1/admin/metrics', async (req, res) => {
     try {
-        const isSuper = isSuperAdmin(req.user);
+        if (!isSuperAdmin(req.user)) {
             return res.status(403).json({ success: false, error: "Superadmin access only." });
         }
 
@@ -1587,7 +1587,7 @@ app.post('/api/v1/extract-header', upload.single('file'), async (req, res) => {
 // 📱 SUPERADMIN MANUAL PHONEPE / OFFLINE UPI RECORDER (ADMIN SDK — KEEPS FIRESTORE RULES LOCKED)
 app.post('/api/v1/admin/manual-payment', async (req, res) => {
     try {
-        const isSuper = isSuperAdmin(req.user);
+        if (!isSuperAdmin(req.user)) {
             return res.status(403).json({ success: false, error: "Superadmin access only." });
         }
 
@@ -1624,7 +1624,7 @@ app.post('/api/v1/admin/manual-payment', async (req, res) => {
 
 app.delete('/api/v1/admin/manual-payment/:docId', async (req, res) => {
     try {
-        const isSuper = isSuperAdmin(req.user);
+        if (!isSuperAdmin(req.user)) {
             return res.status(403).json({ success: false, error: "Superadmin access only." });
         }
 
