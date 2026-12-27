@@ -354,6 +354,11 @@ async function generateAIContent(parts, isJsonMode = false, meta = {}) {
 // ==========================================
 // --- AUTHENTICATION MIDDLEWARE ---
 // ==========================================
+const SUPERADMIN_UID = String(process.env.SUPERADMIN_UID || 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2').trim();
+function isSuperAdmin(user) {
+    return Boolean(user && user.uid && user.uid !== 'guest_user' && user.uid === SUPERADMIN_UID);
+}
+
 const verifyAuthToken = async (req, res, next) => {
     try {
         const authHeader = req.headers.authorization;
@@ -372,7 +377,6 @@ const verifyAuthToken = async (req, res, next) => {
     }
 };
 app.use('/api/v1/', verifyAuthToken);
-
 // =======================================================================
 // 🔥 UNIVERSAL PROMPT ENGINEERING (EXAM & SUBJECT SPECIFIC ARCHETYPES) 🔥
 // =======================================================================
@@ -1085,8 +1089,7 @@ app.post('/api/v1/sync-profile', async (req, res) => {
 
 // 🚑 ONE-CLICK SUPERADMIN RECOVERY: Auth ke saare 38+ users ko Firestore me heal/backfill karega
 app.post('/api/v1/admin/sync-auth-users', async (req, res) => {
-    try {
-        if (!req.user || req.user.uid !== 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2' || req.user.email !== 'shishirk0401@gmail.com') {
+    try {if (!isSuperAdmin(req.user)) {
             return res.status(403).json({ success: false, error: "Superadmin access only." });
         }
 
@@ -1162,7 +1165,7 @@ app.post('/api/v1/admin/sync-auth-users', async (req, res) => {
 // 📊 SUPERADMIN ZERO-BLOAT METRICS (NO FULL QUIZDATA OR BASE64 LOGOS TRANSFERRED)
 app.get('/api/v1/admin/metrics', async (req, res) => {
     try {
-        if (!req.user || req.user.uid !== 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2' || req.user.email !== 'shishirk0401@gmail.com') {
+        const isSuper = isSuperAdmin(req.user);
             return res.status(403).json({ success: false, error: "Superadmin access only." });
         }
 
@@ -1263,7 +1266,7 @@ app.post('/api/v1/create-addon-order', async (req, res) => {
         const uData = userDoc.exists ? (userDoc.data() || {}) : {};
         const plan = String(uData.plan || 'Free').trim();
 
-        if (plan !== 'Elite' && plan !== 'Institute' && uid !== 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2') {
+        if (plan !== 'Elite' && plan !== 'Institute' && !isSuperAdmin(req.user)) {
             return res.status(403).json({ success: false, error: "This ₹149 Lifetime Pass is available for ₹199 Elite and ₹499 Institute users." });
         }
         if (uData.brandingAddonUnlocked === true && uData.pptAddonUnlocked === true) {
@@ -1387,7 +1390,7 @@ app.post('/api/v1/create-ppt-addon-order', async (req, res) => {
         const uData = userDoc.exists ? (userDoc.data() || {}) : {};
         const plan = String(uData.plan || 'Free').trim();
 
-        if (plan !== 'Elite' && plan !== 'Institute' && uid !== 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2') {
+        if (plan !== 'Elite' && plan !== 'Institute' && !isSuperAdmin(req.user)) {
             return res.status(403).json({ success: false, error: "PPT Export Add-On requires ₹199 Elite or ₹499 Institute plan." });
         }
         if (uData.pptAddonUnlocked === true) {
@@ -1493,7 +1496,7 @@ app.post('/api/v1/extract-header', upload.single('file'), async (req, res) => {
             return res.status(401).json({ success: false, error: "Please log in first." });
         }
         const uid = req.user.uid;
-        const isSuper = (uid === 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2' && req.user.email === 'shishirk0401@gmail.com');
+        const isSuper = isSuperAdmin(req.user);
 
         if (!req.file || !req.file.buffer) {
             return res.status(400).json({ success: false, error: "Please upload a header photo." });
@@ -1570,7 +1573,7 @@ app.post('/api/v1/extract-header', upload.single('file'), async (req, res) => {
         res.status(200).json({ success: true, header });
     } catch (error) {
         if (error.message === "BRANDING_LOCKED") {
-            return res.status(403).json({ success: false, error: "🔒 Unlock the ₹50 Custom Header & Watermark Add-On first." });
+            return res.status(403).json({ success: false, error: "🔒 Unlock the ₹149 All-in-One Branding & PPT Pass first." });
         }
         if (error.message === "HEADER_DAILY_LIMIT") {
             return res.status(429).json({ success: false, error: "Daily limit (10 header scans/day) reached. Try again tomorrow." });
@@ -1584,7 +1587,7 @@ app.post('/api/v1/extract-header', upload.single('file'), async (req, res) => {
 // 📱 SUPERADMIN MANUAL PHONEPE / OFFLINE UPI RECORDER (ADMIN SDK — KEEPS FIRESTORE RULES LOCKED)
 app.post('/api/v1/admin/manual-payment', async (req, res) => {
     try {
-        if (!req.user || req.user.uid !== 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2' || req.user.email !== 'shishirk0401@gmail.com') {
+        const isSuper = isSuperAdmin(req.user);
             return res.status(403).json({ success: false, error: "Superadmin access only." });
         }
 
@@ -1621,7 +1624,7 @@ app.post('/api/v1/admin/manual-payment', async (req, res) => {
 
 app.delete('/api/v1/admin/manual-payment/:docId', async (req, res) => {
     try {
-        if (!req.user || req.user.uid !== 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2' || req.user.email !== 'shishirk0401@gmail.com') {
+        const isSuper = isSuperAdmin(req.user);
             return res.status(403).json({ success: false, error: "Superadmin access only." });
         }
 
@@ -1742,8 +1745,7 @@ app.post('/api/v1/support-ticket', async (req, res) => {
 // 🛡️ ADMIN PANEL SE OFFICIAL SUPPORT REPLY (FIRESTORE + BREVO EMAIL)
 app.post('/api/v1/admin/reply-ticket', async (req, res) => {
     try {
-        const superUid = process.env.SUPERADMIN_UID || 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2';
-        if (!req.user || req.user.uid !== superUid) {
+        if (!isSuperAdmin(req.user)) {
             return res.status(403).json({ success: false, error: 'Superadmin access only.' });
         }
 
@@ -3034,7 +3036,7 @@ function sanitizeQuestionsPayload(rawQuestions, maxAllowed) {
 // =======================================================================
 async function assertPdfStudioAccess(req) {
     if (!req.user || req.user.uid === 'guest_user') return { ok: false, status: 401, error: "Please log in first." };
-    const isSuper = (req.user.uid === 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2' || req.user.email === 'shishirk0401@gmail.com');
+    const isSuper = isSuperAdmin(req.user);
     if (isSuper) return { ok: true, brandingUnlocked: true };
     const uDoc = await db.collection('users').doc(req.user.uid).get();
     const uData = uDoc.exists ? (uDoc.data() || {}) : {};
@@ -3255,7 +3257,7 @@ app.post('/api/v1/generate-explanations', async (req, res) => {
             return res.status(400).json({ success: false, error: "No valid questions in batch." });
         }
 
-        const isSuperExp = (req.user.uid === 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2' && req.user.email === 'shishirk0401@gmail.com');
+        const isSuper = isSuperAdmin(req.user);
         if (!isSuperExp) {
             const todayIST = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
             const uRef = db.collection('users').doc(req.user.uid);
@@ -3318,7 +3320,7 @@ app.post('/api/v1/publish-ready-test', async (req, res) => {
         const uData = userDoc.exists ? (userDoc.data() || {}) : {};
         const userPlan = uData.plan || 'Free';
         const userRole = String(uData.role || 'student').trim().toLowerCase();
-        const isSuperadmin = (req.user.uid === 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2' || req.user.email === 'shishirk0401@gmail.com');
+        const isSuper = isSuperAdmin(req.user);
 
         if (!isSuperadmin && (userPlan !== 'Institute' || (userRole !== 'teacher' && userRole !== 'educator'))) {
             return res.status(403).json({
@@ -3749,18 +3751,44 @@ app.post('/api/v1/start-exam', async (req, res) => {
             pyqTag: q.pyqTag || ''
         }));
 
-        await db.collection('examStarts').doc(`${req.user.uid}_${safeCode}`).set({
-            uid: req.user.uid,
-            testCode: safeCode,
-            startedAt: Date.now()
-        }, { merge: true });
+        const durationMins = Number(group.duration) || 30;
+        const durationMs = durationMins * 60 * 1000;
+        const examStartRef = db.collection('examStarts').doc(`${req.user.uid}_${safeCode}`);
+        const isReattempt = !prevAttemptSnap.empty;
+        const now = Date.now();
+        let lockedStartedAt = now;
+
+        await db.runTransaction(async (transaction) => {
+            const startDoc = await transaction.get(examStartRef);
+            if (!isReattempt && startDoc.exists && startDoc.data().startedAt) {
+                const existingStart = Number(startDoc.data().startedAt);
+                if (now >= existingStart + durationMs) {
+                    throw new Error("EXAM_TIME_EXPIRED");
+                }
+                lockedStartedAt = existingStart; // 🛡️ NEVER overwrite official start timestamp
+                return;
+            }
+            transaction.set(examStartRef, {
+                uid: req.user.uid,
+                testCode: safeCode,
+                startedAt: now,
+                isReattempt
+            }, { merge: true });
+        });
+
+        const remainingSeconds = Math.max(1, Math.floor(((lockedStartedAt + durationMs) - now) / 1000));
 
         res.status(200).json({
             success: true,
-            duration: Number(group.duration) || 30,
+            duration: durationMins,
+            startedAt: lockedStartedAt,
+            remainingSeconds,
             quizData: sanitizedQuizData
         });
     } catch (error) {
+        if (error.message === "EXAM_TIME_EXPIRED") {
+            return res.status(403).json({ success: false, error: "⏱️ Your official exam time has already expired." });
+        }
         console.error("🚨 Start Exam Error:", error);
         res.status(500).json({ success: false, error: "Could not start test. Please retry." });
     }
@@ -3962,7 +3990,7 @@ app.post('/api/v1/teacher/workspace-branding', async (req, res) => {
             return res.status(401).json({ success: false, error: "Please log in first." });
         }
         const uid = req.user.uid;
-        const isSuper = (uid === 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2' || req.user.email === 'shishirk0401@gmail.com');
+        const isSuper = isSuperAdmin(req.user);
         const uDoc = await db.collection('users').doc(uid).get();
         const uData = uDoc.exists ? (uDoc.data() || {}) : {};
         const role = String(uData.role || 'student').trim().toLowerCase();
@@ -4458,7 +4486,7 @@ app.get('/api/v1/leaderboard/:code', async (req, res) => {
         }
 
         const classData = classDoc.data() || {};
-        const isSuper = (reqUid === 'J4BHVnJOhrcgFnuoZwA7Sz9XMdo2' || req.user.email === 'shishirk0401@gmail.com');
+        const isSuper = isSuperAdmin(req.user);
         const isOwner = Boolean(classData.instructorUid && classData.instructorUid === reqUid);
 
         if (classData.isDeleted === true && !isOwner && !isSuper) {
@@ -4580,6 +4608,37 @@ const PLAN_CATALOG = Object.freeze({
 });
 const PLAN_RANK = Object.freeze({ Free: 0, Starter: 1, Pro: 2, Elite: 3, Institute: 4 });
 
+async function resolvePlanCoupon(rawCode, planAmount) {
+    const safeCode = xss(String(rawCode || '').trim().toUpperCase().slice(0, 40));
+    if (!safeCode) return { ok: false, status: 400, error: "Please enter a coupon code." };
+
+    const couponDoc = await db.collection('coupons').doc(safeCode).get();
+    if (!couponDoc.exists) return { ok: false, status: 404, error: "Invalid Coupon Code." };
+
+    const d = couponDoc.data() || {};
+    if (!d.isActive) return { ok: false, status: 400, error: "This coupon code is inactive." };
+
+    if (d.validUntil) {
+        const todayIST = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+        const expiryStr = (typeof d.validUntil.toDate === 'function')
+            ? new Date(d.validUntil.toDate().getTime() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10)
+            : String(d.validUntil).trim().slice(0, 10);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(expiryStr) && todayIST > expiryStr) {
+            return { ok: false, status: 400, error: `This coupon expired on ${expiryStr}.` };
+        }
+    }
+
+    const validFor = Array.isArray(d.validFor) ? d.validFor.map(Number) : [];
+    if (!validFor.includes(planAmount)) {
+        return { ok: false, status: 400, error: `This code is not valid for the ₹${planAmount} plan.` };
+    }
+
+    const discountPercent = Math.min(Math.max(Number(d.discountPercent) || 0, 0), 90);
+    const discountAmount = (planAmount * discountPercent) / 100;
+    const finalAmount = Math.max(1, Math.round(planAmount - discountAmount));
+    return { ok: true, code: safeCode, originalAmount: planAmount, finalAmount, discountPercent };
+}
+
 // =======================================================================
 // 🔥 7.A CHECK COUPON (FOR FRONTEND UI) 🔥
 // =======================================================================
@@ -4594,27 +4653,14 @@ app.post('/api/v1/check-coupon', async (req, res) => {
             return res.status(400).json({ success: false, error: "Invalid plan or missing coupon." });
         }
 
-        const safeCode = xss(couponCode.trim().toUpperCase());
-        const couponDoc = await db.collection('coupons').doc(safeCode).get();
-
-        if (!couponDoc.exists) {
-            return res.status(404).json({ success: false, error: "Invalid Coupon Code." });
-        }
-
-        const couponData = couponDoc.data();
-        if (!couponData.isActive || !Array.isArray(couponData.validFor) || !couponData.validFor.includes(planAmount)) {
-            return res.status(400).json({ success: false, error: `This code is not valid for the ₹${planAmount} plan.` });
-        }
-
-        const discountPercent = Math.min(Math.max(Number(couponData.discountPercent) || 0, 0), 90);
-        const discountAmount = (planAmount * discountPercent) / 100;
-        const finalAmount = Math.max(1, Math.round(planAmount - discountAmount));
+        const check = await resolvePlanCoupon(couponCode, planAmount);
+        if (!check.ok) return res.status(check.status).json({ success: false, error: check.error });
 
         res.status(200).json({
             success: true,
-            originalAmount: planAmount,
-            finalAmount: finalAmount,
-            discountPercent: discountPercent
+            originalAmount: check.originalAmount,
+            finalAmount: check.finalAmount,
+            discountPercent: check.discountPercent
         });
     } catch (error) {
         console.error("Coupon Check Error:", error);
@@ -4643,18 +4689,12 @@ app.post('/api/v1/create-order', async (req, res) => {
         let finalPayableAmount = planAmount;
         let appliedCoupon = null;
 
-        if (couponCode) {
-            const safeCode = xss(String(couponCode).trim().toUpperCase());
-            const couponDoc = await db.collection('coupons').doc(safeCode).get();
-
-            if (couponDoc.exists && couponDoc.data().isActive && Array.isArray(couponDoc.data().validFor) && couponDoc.data().validFor.includes(planAmount)) {
-                const discountPercent = Math.min(Math.max(Number(couponDoc.data().discountPercent) || 0, 0), 90);
-                const discount = (planAmount * discountPercent) / 100;
-                finalPayableAmount = Math.max(1, Math.round(planAmount - discount));
-                appliedCoupon = safeCode;
-            }
+        if (couponCode && String(couponCode).trim()) {
+            const check = await resolvePlanCoupon(couponCode, planAmount);
+            if (!check.ok) return res.status(check.status).json({ success: false, error: check.error });
+            finalPayableAmount = check.finalAmount;
+            appliedCoupon = check.code;
         }
-
         const options = {
             amount: Math.round(finalPayableAmount * 100), // paise
             currency: "INR",
@@ -4854,26 +4894,34 @@ app.post('/api/v1/kick-student', async (req, res) => {
             .get();
 
         let docToDelete = null;
+        let kickedUserId = null;
         let nameFallbackId = null;
+        let nameFallbackUid = null;
 
         historySnapshot.forEach(doc => {
             const data = doc.data();
             if (doc.id === safeStudentId || data.userId === safeStudentId) {
                 docToDelete = doc.id;
+                kickedUserId = data.userId || null;
             } else if (!nameFallbackId && data.candidateDetails && data.candidateDetails.name === safeStudentId) {
                 nameFallbackId = doc.id;
+                nameFallbackUid = data.userId || null;
             }
         });
-        if (!docToDelete) docToDelete = nameFallbackId;
-        
+        if (!docToDelete) {
+            docToDelete = nameFallbackId;
+            kickedUserId = nameFallbackUid;
+        }
 
         if (!docToDelete) {
             return res.status(404).json({ success: false, error: "Student result not found in database." });
         }
 
-        // 4. Delete that student's record permanently (Seat Freed!)
+        // 4. Delete history record AND reset examStarts lock so kicked student can retake cleanly
         await db.collection('history').doc(docToDelete).delete();
-
+        if (kickedUserId) {
+            await db.collection('examStarts').doc(`${kickedUserId}_${safeCode}`).delete().catch(() => {});
+        }
         res.status(200).json({ success: true, message: "Student kicked successfully. Seat freed." });
 
     } catch (error) {
@@ -5376,14 +5424,14 @@ app.post('/api/razorpay-webhook', async (req, res) => {
             await db.runTransaction(async (transaction) => {
                 const existing = await transaction.get(payDocRef);
                 if (existing.exists) {
-                    transaction.set(userRef, { pptAddonUnlocked: true }, { merge: true });
+                    transaction.set(userRef, { brandingAddonUnlocked: true, pptAddonUnlocked: true }, { merge: true });
                     return;
                 }
                 transaction.set(payDocRef, {
                     uid,
                     email: notes.userEmail || '',
                     originalPlan: 149,
-                    planName: 'Smartboard PPT Export Add-On',
+                    planName: 'All-in-One Branding & PPT Pass',
                     addonType: 'ppt_export_100',
                     amountPaid: actualPaidRupees || 149,
                     couponUsed: 'ADDON_PPT_149',
@@ -5393,7 +5441,9 @@ app.post('/api/razorpay-webhook', async (req, res) => {
                     timestamp: admin.firestore.FieldValue.serverTimestamp()
                 });
                 transaction.set(userRef, {
+                    brandingAddonUnlocked: true,
                     pptAddonUnlocked: true,
+                    brandingAddonPaymentId: paymentId,
                     pptAddonPaymentId: paymentId,
                     lastUpdated: admin.firestore.FieldValue.serverTimestamp()
                 }, { merge: true });
