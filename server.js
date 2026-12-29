@@ -1742,6 +1742,166 @@ app.post('/api/v1/support-ticket', async (req, res) => {
     }
 });
 
+// =======================================================================
+// 📢 SUPERADMIN TARGETED BROADCAST (IN-APP BELL + REAL FCM PHONE PUSH)
+// =======================================================================
+app.post('/api/v1/admin/send-broadcast', async (req, res) => {
+    try {
+        if (!isSuperAdmin(req.user)) {
+            return res.status(403).json({ success: false, error: "Superadmin access only." });
+        }
+
+        const target = String(req.body.target || 'all').trim().toLowerCase();
+        const singleUid = String(req.body.singleUid || '').trim();
+        const rawTitle = xss(String(req.body.title || '').trim()).slice(0, 120);
+        const rawMessage = xss(String(req.body.message || '').trim()).slice(0, 500);
+
+        if (!rawTitle || !rawMessage) {
+            return res.status(400).json({ success: false, error: "Title and message are required." });
+        }
+
+        let recipients = [];
+        let audienceLabel = 'ALL Users';
+
+        if (target === 'single') {
+            if (!singleUid) return res.status(400).json({ success: false, error: "Select a specific user." });
+            const uDoc = await db.collection('users').doc(singleUid).get();
+            if (!uDoc.exists) return res.status(404).json({ success: false, error: "Selected user not found." });
+            const ud = uDoc.data() || {};
+            recipients = [{ id: uDoc.id, ...ud }];
+            audienceLabel = `Single User (${ud.name || ud.email || uDoc.id})`;
+        } else {
+            const snap = await db.collection('users').get();
+            const allDocs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+            if (target === 'teachers') {
+                recipients = allDocs.filter(u => ['teacher', 'educator'].includes(String(u.role || '').trim().toLowerCase()));
+                audienceLabel = 'Teachers Only';
+            } else if (target === 'students') {
+                recipients = allDocs.filter(u => !['teacher', 'educator'].includes(String(u.role || '').trim().toLowerCase()));
+                audienceLabel = 'Students Only';
+            } else {
+                recipients = allDocs;
+            }
+        }
+
+        if (recipients.length === 0) {
+            return res.status(400).json({ success: false, error: `No users found in ${audienceLabel}.` });
+        }
+
+        const displayTitle = target === 'single' ? `📩 ${rawTitle}` : `📢 ${rawTitle}`;
+        const dateStr = new Date().toLocaleDateString('en-IN');
+
+        // 1. Log broadcast history
+        await db.collection('AdminBroadcasts').add({
+            title: `[${audienceLabel}] ${rawTitle}`,
+            message: rawMessage,
+            target,
+            recipientCount: recipients.length,
+            timestamp: admin.firestore.FieldValue.serverTimestamp()
+        });
+
+        // 2. Write in-app bell notifications (chunked 450 per batch)
+        let batch = db.batch();
+        let batchOps = 0;
+        const tokenOwnerMap = new Map(); // token -> uid
+
+        for (let i = 0; i < recipients.length; i++) {
+            const u = recipients[i];
+            const notiRef = db.collection('users').doc(u.id).collection('notifications').doc();
+            batch.set(notiRef, {
+                title: displayTitle,
+                message: rawMessage,
+                read: false,
+                date: dateStr,
+                timestamp: admin.firestore.FieldValue.serverTimestamp()
+            });
+            batchOps++;
+
+            if (batchOps === 450 || i === recipients.length - 1) {
+                await batch.commit();
+                batch = db.batch();
+                batchOps = 0;
+            }
+
+            if (Array.isArray(u.fcmTokens)) {
+                u.fcmTokens.forEach(t => { if (t && typeof t === 'string') tokenOwnerMap.set(t, u.id); });
+            }
+            if (u.fcmToken && typeof u.fcmToken === 'string') {
+                tokenOwnerMap.set(u.fcmToken, u.id);
+            }
+        }
+
+        // 3. Send REAL FCM Phone Push Notifications
+        const allTokens = Array.from(tokenOwnerMap.keys());
+        let pushDelivered = 0;
+        let pushFailed = 0;
+        const deadTokensByUid = new Map();
+
+        for (let i = 0; i < allTokens.length; i += 500) {
+            const chunk = allTokens.slice(i, i + 500);
+            try {
+                const resp = await admin.messaging().sendEachForMulticast({
+                    tokens: chunk,
+                    notification: {
+                        title: displayTitle,
+                        body: rawMessage
+                    },
+                    data: {
+                        title: displayTitle,
+                        body: rawMessage,
+                        url: 'https://notestoquiz.in/'
+                    },
+                    webpush: {
+                        notification: {
+                            icon: 'https://notestoquiz.in/icon-192-v2.png',
+                            badge: 'https://notestoquiz.in/icon-192-v2.png'
+                        },
+                        fcmOptions: { link: 'https://notestoquiz.in/' }
+                    }
+                });
+                pushDelivered += resp.successCount;
+                pushFailed += resp.failureCount;
+
+                resp.responses.forEach((r, idx) => {
+                    if (!r.success && r.error) {
+                        const code = r.error.code || '';
+                        if (code === 'messaging/registration-token-not-registered' || code === 'messaging/invalid-registration-token') {
+                            const badTok = chunk[idx];
+                            const ownerUid = tokenOwnerMap.get(badTok);
+                            if (ownerUid) {
+                                if (!deadTokensByUid.has(ownerUid)) deadTokensByUid.set(ownerUid, []);
+                                deadTokensByUid.get(ownerUid).push(badTok);
+                            }
+                        }
+                    }
+                });
+            } catch (pushErr) {
+                console.error("⚠️ Admin Broadcast FCM chunk error:", pushErr.message);
+                pushFailed += chunk.length;
+            }
+        }
+
+        // Clean up dead/expired FCM tokens silently
+        for (const [ownerUid, badTokens] of deadTokensByUid.entries()) {
+            db.collection('users').doc(ownerUid).update({
+                fcmTokens: admin.firestore.FieldValue.arrayRemove(...badTokens)
+            }).catch(() => {});
+        }
+
+        res.status(200).json({
+            success: true,
+            audienceLabel,
+            inAppSent: recipients.length,
+            pushTokensFound: allTokens.length,
+            pushDelivered,
+            pushFailed
+        });
+    } catch (error) {
+        console.error("🚨 Admin Broadcast Error:", error);
+        res.status(500).json({ success: false, error: error.message || "Broadcast failed." });
+    }
+});
+
 // 🛡️ ADMIN PANEL SE OFFICIAL SUPPORT REPLY (FIRESTORE + BREVO EMAIL)
 app.post('/api/v1/admin/reply-ticket', async (req, res) => {
     try {
