@@ -1459,14 +1459,14 @@ app.post('/api/v1/verify-ppt-addon-payment', async (req, res) => {
         await db.runTransaction(async (transaction) => {
             const existing = await transaction.get(payDocRef);
             if (existing.exists) {
-                transaction.set(userRef, { pptAddonUnlocked: true }, { merge: true });
+                transaction.set(userRef, { brandingAddonUnlocked: true, pptAddonUnlocked: true }, { merge: true });
                 return;
             }
             transaction.set(payDocRef, {
                 uid,
                 email: req.user.email || notes.userEmail || '',
                 originalPlan: 149,
-                planName: 'Smartboard PPT Export Add-On',
+                planName: 'All-in-One Branding & PPT Pass',
                 addonType: 'ppt_export_100',
                 amountPaid: Number(rzpOrder.amount || 14900) / 100,
                 couponUsed: 'ADDON_PPT_149',
@@ -1476,12 +1476,13 @@ app.post('/api/v1/verify-ppt-addon-payment', async (req, res) => {
                 timestamp: admin.firestore.FieldValue.serverTimestamp()
             });
             transaction.set(userRef, {
+                brandingAddonUnlocked: true,
                 pptAddonUnlocked: true,
+                brandingAddonPaymentId: razorpay_payment_id,
                 pptAddonPaymentId: razorpay_payment_id,
                 lastUpdated: admin.firestore.FieldValue.serverTimestamp()
             }, { merge: true });
         });
-
         res.status(200).json({ success: true, unlocked: true });
     } catch (error) {
         console.error("🚨 Verify PPT Add-On Payment Error:", error);
@@ -3047,8 +3048,8 @@ app.post('/api/v1/create-class', upload.array('files', 6), async (req, res) => {
                                 notification: {
                                     title: "📝 New Test Assigned!",
                                     body: `Your teacher has assigned a new test: "${safeName}". Tap here to start.`,
-                                    icon: "https://notestoquiz.in/icon-192.png",
-                                    badge: "https://notestoquiz.in/icon-192.png",
+                                    icon: "https://notestoquiz.in/icon-192-v2.png",
+                                    badge: "https://notestoquiz.in/icon-192-v2.png",
                                     requireInteraction: true
                                 },
                                 fcmOptions: { link: "https://notestoquiz.in" }
@@ -3418,7 +3419,7 @@ app.post('/api/v1/generate-explanations', async (req, res) => {
         }
 
         const isSuper = isSuperAdmin(req.user);
-        if (!isSuperExp) {
+        if (!isSuper) {
             const todayIST = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
             const uRef = db.collection('users').doc(req.user.uid);
             await db.runTransaction(async (transaction) => {
@@ -3482,7 +3483,7 @@ app.post('/api/v1/publish-ready-test', async (req, res) => {
         const userRole = String(uData.role || 'student').trim().toLowerCase();
         const isSuper = isSuperAdmin(req.user);
 
-        if (!isSuperadmin && (userPlan !== 'Institute' || (userRole !== 'teacher' && userRole !== 'educator'))) {
+        if (!isSuper && (userPlan !== 'Institute' || (userRole !== 'teacher' && userRole !== 'educator'))) {
             return res.status(403).json({
                 success: false,
                 code: 'TEACHER_DASHBOARD_REQUIRED',
@@ -5608,7 +5609,7 @@ app.post('/api/razorpay-webhook', async (req, res) => {
                     lastUpdated: admin.firestore.FieldValue.serverTimestamp()
                 }, { merge: true });
             });
-            console.log(`✅ [WEBHOOK] Unlocked ₹100 PPT Export Add-On for user ${uid} (${paymentId})`);
+            console.log(`✅ [WEBHOOK] Unlocked ₹149 All-in-One Branding & PPT Pass for user ${uid} (${paymentId})`);
         }
 
         return res.status(200).json({ success: true });
