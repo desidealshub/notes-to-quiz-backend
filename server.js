@@ -1834,9 +1834,11 @@ app.post('/api/v1/admin/send-broadcast', async (req, res) => {
 
         // 3. Send REAL FCM Phone Push Notifications
         const allTokens = Array.from(tokenOwnerMap.keys());
+        const recipientById = new Map(recipients.map(u => [u.id, u]));
         let pushDelivered = 0;
         let pushFailed = 0;
         const deadTokensByUid = new Map();
+        const pushErrorSet = new Set();
 
         for (let i = 0; i < allTokens.length; i += 500) {
             const chunk = allTokens.slice(i, i + 500);
@@ -1853,9 +1855,13 @@ app.post('/api/v1/admin/send-broadcast', async (req, res) => {
                         url: 'https://notestoquiz.in/'
                     },
                     webpush: {
+                        headers: { Urgency: 'high', TTL: '86400' },
                         notification: {
+                            title: displayTitle,
+                            body: rawMessage,
                             icon: 'https://notestoquiz.in/icon-192-v2.png',
-                            badge: 'https://notestoquiz.in/icon-192-v2.png'
+                            badge: 'https://notestoquiz.in/icon-192-v2.png',
+                            requireInteraction: true
                         },
                         fcmOptions: { link: 'https://notestoquiz.in/' }
                     }
@@ -1865,7 +1871,9 @@ app.post('/api/v1/admin/send-broadcast', async (req, res) => {
 
                 resp.responses.forEach((r, idx) => {
                     if (!r.success && r.error) {
-                        const code = r.error.code || '';
+                        const code = r.error.code || r.error.message || 'unknown_fcm_error';
+                        pushErrorSet.add(code);
+                        console.warn(`❌ Admin Broadcast FCM failed [${code}]:`, r.error.message);
                         if (code === 'messaging/registration-token-not-registered' || code === 'messaging/invalid-registration-token') {
                             const badTok = chunk[idx];
                             const ownerUid = tokenOwnerMap.get(badTok);
@@ -1878,15 +1886,21 @@ app.post('/api/v1/admin/send-broadcast', async (req, res) => {
                 });
             } catch (pushErr) {
                 console.error("⚠️ Admin Broadcast FCM chunk error:", pushErr.message);
+                pushErrorSet.add(pushErr.code || pushErr.message || 'fcm_exception');
                 pushFailed += chunk.length;
             }
         }
 
-        // Clean up dead/expired FCM tokens silently
+        // Clean up dead/expired FCM tokens from BOTH fcmTokens array AND singular fcmToken field
         for (const [ownerUid, badTokens] of deadTokensByUid.entries()) {
-            db.collection('users').doc(ownerUid).update({
+            const ownerData = recipientById.get(ownerUid) || {};
+            const cleanup = {
                 fcmTokens: admin.firestore.FieldValue.arrayRemove(...badTokens)
-            }).catch(() => {});
+            };
+            if (ownerData.fcmToken && badTokens.includes(ownerData.fcmToken)) {
+                cleanup.fcmToken = admin.firestore.FieldValue.delete();
+            }
+            db.collection('users').doc(ownerUid).update(cleanup).catch(() => {});
         }
 
         res.status(200).json({
@@ -1895,7 +1909,8 @@ app.post('/api/v1/admin/send-broadcast', async (req, res) => {
             inAppSent: recipients.length,
             pushTokensFound: allTokens.length,
             pushDelivered,
-            pushFailed
+            pushFailed,
+            pushErrors: Array.from(pushErrorSet)
         });
     } catch (error) {
         console.error("🚨 Admin Broadcast Error:", error);
