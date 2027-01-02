@@ -138,6 +138,7 @@ app.use(cors({
 }));
 
 // 3. BODY PARSERS (Strict Size Limits + Raw Body Capture for Razorpay Webhook)
+app.use('/api/v1/admin/pyq', express.json({ limit: '12mb' }));
 app.use(express.json({
     limit: '2mb',
     verify: (req, res, buf) => {
@@ -461,8 +462,9 @@ const strictNegativeRules = `
 6. 🔢 INTEGER QUESTIONS: If type is "integer", the 'correctAnswer' MUST be a strict whole number string (e.g., "4", "45") using ONLY numerical digits (0-9). DO NOT include signs, decimals, variables, or words.
 7. 📊 MATCH THE COLUMNS: If a question is "Match the following", you MUST format Column I and Column II strictly SIDE-BY-SIDE using an HTML table inside the 'question' field like this: <table style='width:100%; border-collapse:collapse; margin-top:10px; font-size:0.9em;'><tr style='border-bottom:1px solid #cbd5e1; text-align:left;'><th style='padding:6px;'>Column I</th><th style='padding:6px;'>Column II</th></tr><tr><td style='padding:6px; vertical-align:top;'>(A) Item 1</td><td style='padding:6px; vertical-align:top;'>(P) Match 1</td></tr></table>. Use ONLY single quotes (') inside HTML attributes so JSON never breaks. NEVER stack the two columns one below the other.
 8. 🚨 CRITICAL JSON RULE: Return PURE JSON ARRAY ONLY. NO markdown tags like \`\`\`json. NO introductory or closing text. Start exactly with '[' and end with ']'.
-9. 🚨You MUST explain the correct answer in a detailed, step-by-step format. Use HTML tags for formatting: use <b> for bold, <br> for line breaks, and <ul><li> for bullet points. NEVER output the explanation as a single continuous paragraph. Break it down logically.
-10. 🔀 OPTION-LETTER FREE EXPLANATION: In 'explanation', explain the answer by its actual name, formula, or concept — NEVER write option letters like "Option B is correct" or "सही विकल्प (B) है".`;
+9. 🎯 CONCISE HTML EXPLANATION (MAX 40–65 WORDS): Format 'explanation' cleanly in 2 to 3 short bullet points using <ul><li> and <b> tags (or <br>). Never write long paragraphs or filler praise.
+10. 🔀 OPTION-LETTER FREE EXPLANATION: In 'explanation', explain the answer by its actual name, formula, or concept — NEVER write option letters like "Option B is correct" or "सही विकल्प (B) है".
+11. 🛡️ ZERO FOREIGN-SCRIPT LEAK & ZERO STEM-ECHO: For Hindi papers, use ONLY standard Unicode Devanagari (plus standard English/KaTeX symbols for formulas) — NEVER output Urdu, Arabic, Thai, Chinese, or mixed-script characters. Double-check Hindi conjuncts/spellings (e.g., क्ष = क् + ष, त्र = त् + र, ज्ञ = ज् + ञ, अनुस्वार, ह्रस्व). NEVER copy the exact question phrase blindly as a dummy option.`;
 
 // 🔥 THE ULTIMATE JSON + LATEX PARSER (KILLS \text -> ext & \frac -> rac WITHOUT TRIPLE-BACKSLASH BUG)
 function repairCorruptedLatexInObj(val) {
@@ -569,6 +571,7 @@ function normalizePhoneticText(str) {
         .replace(/ँ/g, 'ं')
         .replace(/यि/g, 'इ')             // यीस्ट == ईस्ट
         .replace(/द्ध/g, 'ध')            // अर्द्धसूत्री == अर्धसूत्री
+        .replace(/(ियों|याँ|ों|ें)(?=\s|$|[.,?!:;()'"`~-])/g, '') // Collapse Hindi plural/case inflections (स्वरों == स्वर)
         .replace(/([a-z0-9])-([a-z0-9])/g, '$1$2'); // Cu-T == CuT
 }
 
@@ -599,6 +602,27 @@ function getNormalizedAnswerValue(q) {
     const key = String((q && q.correctAnswer) || '').trim().toUpperCase();
     const raw = (q && q.options && q.options[key] !== undefined) ? q.options[key] : key;
     return normalizeAnswerString(raw);
+}
+
+function hasCorruptForeignScript(text) {
+    return /[\u0600-\u06FF\u0750-\u077F\u0E00-\u0E7F\u4E00-\u9FFF\u0400-\u04FF\u3040-\u30FF\uAC00-\uD7AF]/.test(String(text || ''));
+}
+
+function hasCorruptScriptInQuestion(q) {
+    if (!q) return true;
+    const opts = (q.options && typeof q.options === 'object') ? Object.values(q.options) : [];
+    const blob = [q.question || '', ...opts, q.explanation || ''].join(' ');
+    return hasCorruptForeignScript(blob);
+}
+
+function hasStemEchoOption(q) {
+    if (!q || (q.type || 'single') === 'integer' || !q.options || typeof q.options !== 'object') return false;
+    const normQ = normalizePhoneticText(q.question || '').replace(/\s+/g, ' ').trim();
+    if (normQ.length < 18) return false;
+    return ['A', 'B', 'C', 'D'].some((k) => {
+        const opt = normalizePhoneticText(q.options[k] || '').replace(/\s+/g, ' ').trim();
+        return opt.length >= 12 && normQ.startsWith(opt);
+    });
 }
 
 function hasDuplicateOptions(q) {
@@ -839,7 +863,7 @@ async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, batchOffset =
                 merged.push(q);
                 return;
             }
-            if (hasDuplicateOptions(q)) return;
+            if (hasCorruptScriptInQuestion(q) || hasDuplicateOptions(q) || hasStemEchoOption(q)) return;
 
             const normKey = normalizePhoneticText(q.question)
                 .replace(/\s+/g, '')
@@ -932,7 +956,7 @@ async function generateBatchedQuiz({ totalCount, maxPerBatch = 25, batchOffset =
     const addRelaxedRefillQuestions = (arr) => {
         if (!Array.isArray(arr)) return;
         arr.forEach((q) => {
-            if (!q || !q.question || hasDuplicateOptions(q)) return;
+            if (!q || !q.question || hasCorruptScriptInQuestion(q) || hasDuplicateOptions(q) || hasStemEchoOption(q)) return;
             const normKey = String(q.question)
                 .toLowerCase()
                 .replace(/<[^>]+>/g, '')
@@ -2107,8 +2131,8 @@ app.post('/api/v1/chat-tutor', async (req, res) => {
         [YOUR TASK & STRICT RULES]
         1. STRICT LANGUAGE MATCHING: Analyze the language and script of the "Original Question". You MUST write your ENTIRE reply in that EXACT SAME language. For example, if the question is in Hindi (Devanagari script), you MUST reply in pure Hindi (Devanagari). The ONLY exception is if the student explicitly asks you to explain in English/Hindi inside their "Student's Doubt".
         2. EXPLAIN LIKE I'M AN 8TH GRADER: The student is confused. Break down the concept into the absolute simplest terms. Explain it as if you are teaching an 8th-class student. Use simple daily-life examples, analogies, and avoid heavy academic jargon.
-        3. BE DIRECT & DETAILED: Do not just copy-paste the "Original Explanation". Understand what exactly the student is asking in their doubt, and clear it up step-by-step.
-        4. WARM TONE: Start with an encouraging and positive opening.
+        3. BE DIRECT & CONCISE (MAX 110–140 WORDS): Do not copy-paste the "Original Explanation" and do NOT write long essays or lengthy praise intros. Clear the exact confusion in 3–4 crisp bullet points + 1 short daily-life example.
+        4. WARM & CRISP TONE: Start with 1 short friendly line (max 10 words), then jump straight into the answer.
         5. NO MARKDOWN: NEVER use asterisks (**) or underscores (__) for bolding. If you need to emphasize, use standard HTML <b>tags</b>.
         6. NO ASCII GRAPHS: NEVER try to draw y-axis/x-axis graphs using text characters. It breaks the mobile UI.
         7. MATH FORMATTING: Wrap all mathematical variables, expressions, and equations in single '$' signs for LaTeX rendering.
@@ -2310,7 +2334,10 @@ app.post('/api/v1/generate-quiz', upload.array('files', 5), async (req, res) => 
 
                 const qtyPhrase = markFilter !== 'all'
                     ? `up to ${batchCount} clean, accurate MCQs strictly obeying the Visual Mark Filter below`
-                    : `exactly ${batchCount} clean, accurate MCQs testing them`;
+                    : `EXACTLY ${batchCount} clean, exam-grade MCQs strictly grounded in the uploaded material.
+                EXACT COUNT & LOGICAL VARIATION STRATEGY:
+                - First extract all direct MCQs and distinct facts present in the uploaded pages.
+                - If the uploaded pages contain fewer direct items than ${batchCount}, DO NOT stop short and DO NOT make dumb cosmetic rephrases. Instead, derive logically sound, Indian exam-POV variations strictly from the SAME uploaded concepts using: (a) Conceptual Converse (Unit <-> Quantity, Reagent <-> Product, Formula <-> Condition, Author <-> Work), (b) "Which statement is INCORRECT / CORRECT?", (c) Assertion (A) & Reason (R), or (d) Formula/numerical application twists.`;
 
                 const prompt = `You are a skilled and practical Indian teacher. Analyze the attached image/file carefully.
                 YOUR TASK: Extract/generate ${qtyPhrase}.
@@ -2638,7 +2665,7 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
 
         const { quizArray, missingCount } = await generateBatchedQuiz({
          totalCount: qCount,
-         maxPerBatch: 25,
+         maxPerBatch: (isHindiSub || isSanskritSub) ? 20 : 25,
          batchOffset: safeChunkIdx * 2,
          totalGlobalBatches: safeTotalChunks > 1 ? (safeTotalChunks * 2) : null,
          excludeQuestions: safeExcludeList,
@@ -2927,7 +2954,11 @@ app.post('/api/v1/create-class', upload.array('files', 6), async (req, res) => {
                 } else {
                     const countLine = classMarkFilter !== 'all'
                         ? `Generate/extract up to ${batchCount} MCQs STRICTLY obeying the Visual Mark Filter below.`
-                        : `Generate EXACTLY ${batchCount} distinct multiple choice questions (MCQs) STRICTLY based on this content. COUNT YOUR ARRAY ITEMS BEFORE FINISHING — NEVER stop early at fewer than ${batchCount} items. If pages are concise, create distinct conceptual, statement-based, and application MCQs grounded in the notes.`;
+                        : `Generate EXACTLY ${batchCount} distinct, exam-grade MCQs STRICTLY grounded in the uploaded files. COUNT YOUR ARRAY ITEMS BEFORE FINISHING — NEVER stop early at fewer than ${batchCount} items.
+                    EXACT COUNT & LOGICAL EXAM-POV STRATEGY:
+                    - Priority 1: Extract every direct MCQ and unique fact/formula present in the uploaded pages.
+                    - Priority 2: If the uploaded pages have fewer direct questions than ${batchCount}, DO NOT leave the count short and DO NOT make lazy cosmetic rephrases. Derive logically valid, exam-POV new MCQs strictly from the same uploaded concepts using: (a) Conceptual Converse (Unit <-> Quantity, Reagent <-> Product, Rule <-> Example, Author <-> Book), (b) "Which of the following is INCORRECT / CORRECT?", (c) Assertion (A) & Reason (R), and (d) Numerical/application twists using the exact formulas in the notes.`;
+                    
                     prompt = `You are an expert academic examiner. Analyze the attached study notes/files.
                     ${countLine}
                     ${classMarkInstruction}
@@ -5667,6 +5698,249 @@ app.use((err, req, res, next) => {
 });
 
 const PORT = process.env.PORT || 5000;
+
+// =========================================================================
+// 📚 SUPERADMIN CLOUD PYQ BUILDER (Phone Capture -> Cloud Draft -> Laptop JSON)
+// =========================================================================
+const PYQ_SUPERADMIN_UID = "J4BHVnJOhrcgFnuoZwA7Sz9XMdo2";
+
+async function verifyPyqSuperadmin(req, res, next) {
+    try {
+        const authHeader = req.headers.authorization || '';
+        const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+        if (!token) return res.status(401).json({ success: false, error: 'Missing auth token.' });
+        const decoded = await admin.auth().verifyIdToken(token);
+        if (decoded.uid !== PYQ_SUPERADMIN_UID) {
+            return res.status(403).json({ success: false, error: 'Forbidden: Superadmin only.' });
+        }
+        req.adminUid = decoded.uid;
+        next();
+    } catch (err) {
+        return res.status(401).json({ success: false, error: 'Invalid or expired token.' });
+    }
+}
+
+function makePyqSlug(str) {
+    return String(str || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 60) || 'draft';
+}
+
+function cleanAndParseAiJson(raw) {
+    if (Array.isArray(raw) || (raw && typeof raw === 'object')) return raw;
+    let txt = String(raw || '').trim();
+    txt = txt.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+    try {
+        return JSON.parse(txt);
+    } catch (e) {
+        const firstBrace = txt.indexOf('{');
+        const firstBracket = txt.indexOf('[');
+        const start = (firstBracket !== -1 && (firstBrace === -1 || firstBracket < firstBrace)) ? firstBracket : firstBrace;
+        const end = start === firstBracket ? txt.lastIndexOf(']') : txt.lastIndexOf('}');
+        if (start !== -1 && end > start) {
+            return JSON.parse(txt.slice(start, end + 1));
+        }
+        throw new Error('AI returned malformed JSON. Retry with a clearer/cropped photo.');
+    }
+}
+
+// 1. List all Cloud PYQ Drafts (Metadata only - fast on mobile)
+app.get('/api/v1/admin/pyq/drafts', verifyPyqSuperadmin, async (req, res) => {
+    try {
+        const snap = await db.collection('pyq_drafts').orderBy('updatedAt', 'desc').get();
+        const drafts = snap.docs.map(d => {
+            const data = d.data() || {};
+            const qs = Array.isArray(data.questions) ? data.questions : [];
+            return {
+                id: d.id,
+                board: data.board || '',
+                className: data.className || '',
+                medium: data.medium || '',
+                subject: data.subject || '',
+                chapter: data.chapter || '',
+                questionCount: qs.length,
+                flaggedCount: qs.filter(q => q.answerFlagged).length,
+                updatedAtMs: data.updatedAt && data.updatedAt.toMillis ? data.updatedAt.toMillis() : Date.now()
+            };
+        });
+        res.json({ success: true, drafts });
+    } catch (err) {
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// 2. Fetch Single Draft with all Questions (Phone Preview & Laptop Export)
+app.get('/api/v1/admin/pyq/draft/:id', verifyPyqSuperadmin, async (req, res) => {
+    try {
+        const doc = await db.collection('pyq_drafts').doc(req.params.id).get();
+        if (!doc.exists) return res.status(404).json({ success: false, error: 'Draft not found.' });
+        res.json({ success: true, draft: { id: doc.id, ...doc.data() } });
+    } catch (err) {
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// 3. Extract MCQs from 1-2 Book Photos via gemini-3.8-flash (LOW) & Append to Cloud Draft
+app.post('/api/v1/admin/pyq/extract', express.json({ limit: '10mb' }), verifyPyqSuperadmin, async (req, res) => {
+    try {
+        const { draftId, board, className, medium, subject, chapter, images } = req.body || {};
+        if (!board || !className || !medium || !subject || !chapter) {
+            return res.status(400).json({ success: false, error: 'Board, Class, Medium, Subject, and Chapter are required.' });
+        }
+        if (!Array.isArray(images) || images.length === 0 || images.length > 2) {
+            return res.status(400).json({ success: false, error: 'Upload 1 or 2 photos at a time.' });
+        }
+
+        const finalDraftId = (draftId && String(draftId).trim())
+            ? String(draftId).trim().replace(/[^a-zA-Z0-9_-]/g, '')
+            : `${makePyqSlug(board)}_${makePyqSlug(className)}_${makePyqSlug(medium)}_${makePyqSlug(subject)}_${makePyqSlug(chapter)}`.slice(0, 110);
+
+        const promptText = `You are a strict Indian Exam PYQ Digitizer for ${board} Class ${className} (${medium} Medium) — Subject: ${subject}, Chapter: ${chapter}.
+Extract EVERY Objective MCQ visible in the uploaded book/question-bank image(s).
+STRICT RULES:
+1. Return ONLY a valid JSON object: { "questions": [ ... ] }.
+2. Each item MUST have exact keys:
+   - "year": exam year tag printed beside the question (e.g. "2023A", "2022", or "" if none)
+   - "question": clean question text (use standard Unicode Devanagari for Hindi; NEVER mix Urdu/Arabic/Thai characters; wrap complex math/chem formulas in $...$ KaTeX; convert simple branched organic structures into clean condensed formulas like $(CH_3)_3CNH_2$)
+   - "options": { "A": "...", "B": "...", "C": "...", "D": "..." }
+   - "correctAnswer": single uppercase letter "A", "B", "C", or "D" based on YOUR INDEPENDENT SCIENTIFIC/FACTUAL VERIFICATION
+   - "explanation": crisp 1-2 line original explanation in ${medium} medium (do NOT copy long book theory)
+   - "hasDiagram": true ONLY if the question cannot be understood without a figure/circuit/graph, else false
+   - "answerFlagged": true if the book's printed/pen-ticked answer conflicts with the factually correct answer OR if part of the text is blurry/cut-off, else false
+   - "flagNote": short reason if answerFlagged is true (e.g. "Book ticked A, verified B"), else ""
+3. Skip subjective/short-answer/long-answer sections completely. Extract ONLY MCQs with 4 options.`;
+
+        const parts = [{ text: promptText }];
+        for (const img of images) {
+            if (!img || !img.data) continue;
+            parts.push({
+                inlineData: {
+                    mimeType: img.mimeType || 'image/jpeg',
+                    data: String(img.data)
+                }
+            });
+        }
+
+        const aiRes = await generateAIContent(parts, true, {
+            route: 'scan_notes',
+            forceModel: 'gemini-3.8-flash',
+            uid: req.adminUid
+        });
+
+        const parsed = cleanAndParseAiJson(aiRes && aiRes.text ? aiRes.text : aiRes);
+        const extracted = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.questions) ? parsed.questions : []);
+        if (extracted.length === 0) {
+            return res.status(422).json({ success: false, error: 'No MCQs detected in photo. Crop closer to objective questions and retry.' });
+        }
+
+        const docRef = db.collection('pyq_drafts').doc(finalDraftId);
+        const existingDoc = await docRef.get();
+        const existingQs = existingDoc.exists && Array.isArray(existingDoc.data().questions)
+            ? existingDoc.data().questions
+            : [];
+
+        const seenSet = new Set(existingQs.map(q => String(q.question || '').toLowerCase().replace(/\s+/g, ' ').trim()));
+        let addedCount = 0;
+        let skippedDuplicates = 0;
+
+        for (const item of extracted) {
+            const qText = String(item.question || '').trim();
+            if (!qText || !item.options) continue;
+            const norm = qText.toLowerCase().replace(/\s+/g, ' ').trim();
+            if (seenSet.has(norm)) {
+                skippedDuplicates++;
+                continue;
+            }
+            seenSet.add(norm);
+            const ans = String(item.correctAnswer || 'A').trim().toUpperCase().slice(0, 1);
+            const cleanOpts = {
+                A: String(item.options.A || '').trim(),
+                B: String(item.options.B || '').trim(),
+                C: String(item.options.C || '').trim(),
+                D: String(item.options.D || '').trim()
+            };
+            const cleanExp = String(item.explanation || '').trim();
+            const scriptCorrupt = hasCorruptForeignScript([qText, cleanOpts.A, cleanOpts.B, cleanOpts.C, cleanOpts.D, cleanExp].join(' '));
+            existingQs.push({
+                id: `${finalDraftId}_${String(existingQs.length + 1).padStart(3, '0')}`,
+                board,
+                class: String(className),
+                medium,
+                subject,
+                chapter,
+                year: String(item.year || '').trim(),
+                question: qText,
+                options: cleanOpts,
+                correctAnswer: ['A', 'B', 'C', 'D'].includes(ans) ? ans : 'A',
+                explanation: cleanExp,
+                hasDiagram: Boolean(item.hasDiagram),
+                answerFlagged: Boolean(item.answerFlagged) || scriptCorrupt,
+                flagNote: scriptCorrupt
+                    ? (`Foreign script glitch detected — check & edit. ${String(item.flagNote || '').trim()}`).trim()
+                    : String(item.flagNote || '').trim()
+            });
+            addedCount++;
+        }
+
+        const payload = {
+            board,
+            className: String(className),
+            medium,
+            subject,
+            chapter,
+            questions: existingQs,
+            updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        };
+
+        const approxBytes = Buffer.byteLength(JSON.stringify(existingQs), 'utf8');
+        if (approxBytes > 880000) {
+            return res.status(400).json({ success: false, error: 'Chapter draft reached Firestore 1MB safety limit. Export & start Part 2.' });
+        }
+
+        await docRef.set(payload, { merge: true });
+        res.json({
+            success: true,
+            draftId: finalDraftId,
+            addedCount,
+            skippedDuplicates,
+            totalQuestions: existingQs.length,
+            draft: { id: finalDraftId, ...payload }
+        });
+    } catch (err) {
+        console.error('PYQ Extract Error:', err);
+        res.status(500).json({ success: false, error: err.message || 'Extraction failed.' });
+    }
+});
+
+// 4. Save Edited / Deleted Questions Back to Cloud Draft
+app.post('/api/v1/admin/pyq/draft/:id/save', express.json({ limit: '5mb' }), verifyPyqSuperadmin, async (req, res) => {
+    try {
+        const { questions } = req.body || {};
+        if (!Array.isArray(questions)) {
+            return res.status(400).json({ success: false, error: 'Invalid questions array.' });
+        }
+        const docRef = db.collection('pyq_drafts').doc(req.params.id);
+        await docRef.set({
+            questions,
+            updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        }, { merge: true });
+        res.json({ success: true, totalQuestions: questions.length });
+    } catch (err) {
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// 5. Delete Entire Draft
+app.delete('/api/v1/admin/pyq/draft/:id', verifyPyqSuperadmin, async (req, res) => {
+    try {
+        await db.collection('pyq_drafts').doc(req.params.id).delete();
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
 app.listen(PORT, () => {
     console.log(`🚀 Production Server running on port ${PORT}`);
 });
