@@ -634,8 +634,10 @@ function hasDuplicateOptions(q) {
 }
 
 function areSameSpecificAnswers(ansA, ansB) {
-    if (!ansA || !ansB || ansA.length < 2 || ansB.length < 2) return false;
+    if (!ansA || !ansB) return false;
     if (GENERIC_ANSWERS.has(ansA) || GENERIC_ANSWERS.has(ansB)) return false;
+    const isTinyGeneric = (s) => s.length < 2 && /^[a-d0-9]$/i.test(s);
+    if (isTinyGeneric(ansA) || isTinyGeneric(ansB)) return false;
     if (ansA === ansB) return true;
     // Catch prefix/substring variants like "एलेक्जेंडरफ्लेमिंग" vs "फ्लेमिंग" or "कॉपरटि" vs "कॉपरटिcut"
     if (Math.min(ansA.length, ansB.length) >= 5 && (ansA.includes(ansB) || ansB.includes(ansA))) return true;
@@ -2678,10 +2680,21 @@ app.post('/api/v1/generate-custom-test', async (req, res) => {
                     ? focusDirective.slice(focusDirective.indexOf('\n🚫'))
                     : '';
 
-                // Prevent Physics/UPSC directives from ever leaking into Language or SST board papers
+                // Prevent Physics/UPSC or other-chapter directives from leaking into a single-chapter Language paper
                 if (isLanguageSub) {
-                    const dirPool = isGrammarOnlySub ? LANG_GRAMMAR_DIRECTIVES : LANG_BOOK_DIRECTIVES;
-                    activeFocus = (totalBatches > 1 ? dirPool[batchIndex % dirPool.length] : dirPool[0]) + avoidTail;
+                    const isSingleGrammarChapter = isGrammarOnlySub && !isMiscChapter && chapterList.length <= 1;
+                    if (isSingleGrammarChapter) {
+                        const SINGLE_GRAMMAR_FOCUS = [
+                            `STRICT SINGLE-CHAPTER LOCK ("${safeChapter}"): Ask core definitions, types, and primary rules STRICTLY from "${safeChapter}". NEVER ask questions from other grammar chapters (no पर्यायवाची, विलोम, मुहावरे, संधि, समास, वाक्य शुद्धि unless "${safeChapter}" is that topic).`,
+                            `STRICT SINGLE-CHAPTER LOCK ("${safeChapter}"): Ask direct identification examples and board-level MCQs STRICTLY from "${safeChapter}". Zero out-of-chapter topics.`,
+                            `STRICT SINGLE-CHAPTER LOCK ("${safeChapter}"): Ask subtle distinctions, exceptions, and statement-based MCQs STRICTLY from "${safeChapter}". Zero out-of-chapter topics.`,
+                            `STRICT SINGLE-CHAPTER LOCK ("${safeChapter}"): Ask untouched sub-facts and tricky 1-mark exam traps STRICTLY from "${safeChapter}". Zero out-of-chapter topics.`
+                        ];
+                        activeFocus = SINGLE_GRAMMAR_FOCUS[batchIndex % SINGLE_GRAMMAR_FOCUS.length] + avoidTail;
+                    } else {
+                        const dirPool = isGrammarOnlySub ? LANG_GRAMMAR_DIRECTIVES : LANG_BOOK_DIRECTIVES;
+                        activeFocus = (totalBatches > 1 ? dirPool[batchIndex % dirPool.length] : dirPool[0]) + avoidTail;
+                    }
                 } else if (isBoardExam && isSstSub) {
                     activeFocus = (totalBatches > 1 ? SST_BOARD_DIRECTIVES[batchIndex % SST_BOARD_DIRECTIVES.length] : '') + avoidTail;
                 }
