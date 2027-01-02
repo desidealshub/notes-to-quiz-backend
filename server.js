@@ -286,7 +286,7 @@ async function assertDailyAiBudgetSafe() {
     try {
         const snap = await db.collection('ai_usage_daily').doc(todayIST).get();
         const d = snap.exists ? (snap.data() || {}) : {};
-        const estInr = ((Number(d.inputTokens || 0) / 1000000) * 42) + ((Number(d.outputTokens || 0) / 1000000) * 351);
+        const estInr = ((Number(d.inputTokens || 0) / 1000000) * 65) + ((Number(d.outputTokens || 0) / 1000000) * 380);
         _aiSpendCache = { checkedAt: Date.now(), todayInr: estInr, dayKey: todayIST };
         if (estInr >= maxDailyInr) {
             console.error(`🚨 DAILY AI SPEND KILL-SWITCH HIT: ₹${estInr.toFixed(2)} >= ₹${maxDailyInr}`);
@@ -308,14 +308,25 @@ async function generateAIContent(parts, isJsonMode = false, meta = {}) {
     while (attempts < maxRetries) {
         try {
             const ai = aiClients[currentClientIndex];
+            const hasMediaUpload = Array.isArray(parts) && parts.some(
+                p => p && typeof p === 'object' && (p.inlineData || p.fileData)
+            );
+
+            // Auto-Route: Photo/PDF Vision -> gemini-3.8-flash (LOW thinking), Text/Custom/Explanations/Tutor -> gemini-3.5-flash-lite (MINIMAL default)
+            const selectedModel = (meta && meta.forceModel)
+                ? meta.forceModel
+                : (hasMediaUpload ? 'gemini-3.8-flash' : 'gemini-3.5-flash-lite');
 
             const configParams = {};
             if (isJsonMode) {
                 configParams.responseMimeType = "application/json";
             }
+            if (selectedModel === 'gemini-3.8-flash') {
+                configParams.thinkingConfig = { thinkingLevel: 'LOW' };
+            }
 
             const response = await ai.models.generateContent({
-                model: 'gemini-3.6-flash',
+                model: selectedModel,
                 contents: parts,
                 config: configParams
             });
